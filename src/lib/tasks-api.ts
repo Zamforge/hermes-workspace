@@ -99,6 +99,27 @@ export type ClaudeTask = {
   created_at: string
   updated_at: string
   session_id?: string | null
+  // Operational enrichment — present when the Hermes kanban backend is active
+  last_heartbeat_at?: number | null
+  worker_pid?: number | null
+  max_runtime_seconds?: number | null
+  latest_summary?: string | null
+  consecutive_failures?: number | null
+  last_failure_error?: string | null
+  result?: string | null
+  latest_run_outcome?: string | null
+  age?: {
+    created_age_seconds?: number | null
+    started_age_seconds?: number | null
+    time_to_complete_seconds?: number | null
+  } | null
+  diagnostics?: Array<{
+    kind: string
+    severity: string
+    title: string
+    detail?: string | null
+    count?: number | null
+  }> | null
 }
 
 export type CreateTaskInput = {

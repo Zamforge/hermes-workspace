@@ -1,6 +1,8 @@
 import { cn } from '@/lib/utils'
 import type { ClaudeTask } from '@/lib/tasks-api'
 import { PRIORITY_COLORS, isOverdue } from '@/lib/tasks-api'
+import { resolveLabels, LabelPills } from '@/lib/kanban-labels'
+import { RunningCardMeta, BlockedCardMeta, DoneCardMeta } from '@/lib/task-enrichment'
 
 type Props = {
   task: ClaudeTask
@@ -21,9 +23,19 @@ export function formatTaskAssigneeLabel(
 export function TaskCard({ task, assigneeLabels = {}, onClick, onDragStart, isDragging }: Props) {
   const overdue = isOverdue(task)
   const priorityColor = PRIORITY_COLORS[task.priority]
-  const visibleTags = task.tags.slice(0, 2)
-  const extraTagCount = task.tags.length - 2
   const assigneeLabel = formatTaskAssigneeLabel(task.assignee, assigneeLabels)
+
+  // Split tags: label:* tags → LabelPills; the rest → chips
+  const labelTags = task.tags.filter((t) => t.startsWith('label:'))
+  const plainTags = task.tags.filter((t) => !t.startsWith('label:'))
+  const visibleTags = plainTags.slice(0, 2)
+  const extraTagCount = plainTags.length - 2
+  const resolvedLabels = resolveLabels(labelTags, `${task.title} ${task.description}`)
+
+  const isRunning = task.column === 'in_progress'
+  const isBlocked = task.column === 'blocked'
+  const isDone = task.column === 'done'
+  const hasEnrichment = isRunning || isBlocked || isDone
 
   return (
     <div
@@ -49,8 +61,36 @@ export function TaskCard({ task, assigneeLabels = {}, onClick, onDragStart, isDr
         {task.title}
       </p>
 
-      {task.description && (
-        <p className="text-xs text-[var(--theme-muted)] line-clamp-2 mb-2">
+      {/* Two-tier label pills (from label:* tags) */}
+      {resolvedLabels.length > 0 ? <LabelPills labels={resolvedLabels} /> : null}
+
+      {/* Status-specific enrichment */}
+      {isRunning ? (
+        <RunningCardMeta
+          lastHeartbeatAt={task.last_heartbeat_at}
+          workerPid={task.worker_pid}
+          startedAgeSeconds={task.age?.started_age_seconds}
+          maxRuntimeSeconds={task.max_runtime_seconds}
+          latestSummary={task.latest_summary}
+        />
+      ) : isBlocked ? (
+        <BlockedCardMeta
+          latestSummary={task.latest_summary}
+          consecutiveFailures={task.consecutive_failures}
+          lastFailureError={task.last_failure_error}
+          diagnostics={task.diagnostics}
+        />
+      ) : isDone ? (
+        <DoneCardMeta
+          outcome={task.latest_run_outcome}
+          durationSeconds={task.age?.time_to_complete_seconds}
+          latestSummary={task.latest_summary ?? task.result}
+        />
+      ) : null}
+
+      {/* Description (only when no enrichment meta occupies the space) */}
+      {!hasEnrichment && task.description && (
+        <p className="text-xs text-[var(--theme-muted)] line-clamp-2 mb-2 mt-1">
           {task.description}
         </p>
       )}

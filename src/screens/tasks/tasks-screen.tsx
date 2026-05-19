@@ -26,6 +26,7 @@ import {
   updateTask,
 } from '@/lib/tasks-api'
 import { stashPendingSend } from '@/screens/chat/pending-send'
+import { TIER1_LABELS, resolveLabels } from '@/lib/kanban-labels'
 
 const QUERY_KEY = ['claude', 'tasks'] as const
 const ASSIGNEES_KEY = ['claude', 'tasks', 'assignees'] as const
@@ -60,6 +61,8 @@ export function TasksScreen() {
   const navigate = useNavigate()
   const initialAssignee = typeof search.assignee === 'string' ? search.assignee : null
   const [assigneeFilter, setAssigneeFilter] = useState<string | null>(initialAssignee)
+  const [filterTier1, setFilterTier1] = useState<string | null>(null)
+  const [filterTier2, setFilterTier2] = useState<string | null>(null)
 
   const tasksQuery = useQuery({
     queryKey: [...QUERY_KEY, showDone],
@@ -93,13 +96,17 @@ export function TasksScreen() {
     }
     for (const t of tasks) {
       if (assigneeFilter && t.assignee !== assigneeFilter) continue
+      if (filterTier1) {
+        const labels = resolveLabels(t.tags, `${t.title} ${t.description}`)
+        if (!labels.some((l) => l.tier1 === filterTier1 && (!filterTier2 || l.tier2 === filterTier2))) continue
+      }
       map[t.column].push(t)
     }
     for (const col of COLUMN_ORDER) {
       map[col].sort((a, b) => a.position - b.position)
     }
     return map
-  }, [tasks, assigneeFilter])
+  }, [tasks, assigneeFilter, filterTier1, filterTier2])
 
   const stats = useMemo(() => {
     const total = tasks.length
@@ -110,6 +117,29 @@ export function TasksScreen() {
     const completion = total > 0 ? Math.round((done / total) * 100) : 0
     return { total, running, blocked, done, overdue, completion }
   }, [tasks])
+
+  // Label distribution for filter bar
+  const labelCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const t of tasks) {
+      const seen = new Set<string>()
+      for (const l of resolveLabels(t.tags, `${t.title} ${t.description}`)) {
+        if (!seen.has(l.tier1)) { seen.add(l.tier1); counts.set(l.tier1, (counts.get(l.tier1) ?? 0) + 1) }
+      }
+    }
+    return counts
+  }, [tasks])
+
+  const tier2Counts = useMemo(() => {
+    if (!filterTier1) return new Map<string, number>()
+    const counts = new Map<string, number>()
+    for (const t of tasks) {
+      for (const l of resolveLabels(t.tags, `${t.title} ${t.description}`)) {
+        if (l.tier1 === filterTier1 && l.tier2) counts.set(l.tier2, (counts.get(l.tier2) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [tasks, filterTier1])
 
   const invalidate = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: QUERY_KEY })
@@ -254,6 +284,64 @@ export function TasksScreen() {
           {TASKS_BOARD_HELP_TEXT}
         </p>
       </header>
+
+      {/* Label filter bar */}
+      <div className="space-y-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => { setFilterTier1(null); setFilterTier2(null) }}
+            className={cn(
+              'rounded-full border px-2.5 py-1 text-[10px] font-semibold transition-colors',
+              filterTier1 === null
+                ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]'
+                : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-hover)]',
+            )}
+          >
+            All
+          </button>
+          {TIER1_LABELS.map((tier) => {
+            const count = labelCounts.get(tier.id) ?? 0
+            return (
+              <button
+                key={tier.id}
+                type="button"
+                onClick={() => { setFilterTier1(filterTier1 === tier.id ? null : tier.id); setFilterTier2(null) }}
+                className={cn(
+                  'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold transition-colors',
+                  filterTier1 === tier.id
+                    ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]'
+                    : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-hover)]',
+                )}
+              >
+                <span className={cn('h-2 w-2 rounded-full', tier.color)} />
+                {tier.label}
+                {count > 0 ? <span className="opacity-50">{count}</span> : null}
+              </button>
+            )
+          })}
+        </div>
+        {filterTier1 && tier2Counts.size > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5 pl-1">
+            <span className="text-[9px] text-[var(--theme-muted)]">Scope:</span>
+            {[...tier2Counts.entries()].map(([t2, count]) => (
+              <button
+                key={t2}
+                type="button"
+                onClick={() => setFilterTier2(filterTier2 === t2 ? null : t2)}
+                className={cn(
+                  'rounded-full border px-2 py-0.5 text-[9px] font-semibold transition-colors',
+                  filterTier2 === t2
+                    ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]'
+                    : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-hover)]',
+                )}
+              >
+                {t2} <span className="opacity-50">{count}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
+      </div>
 
       {/* Board */}
       <div

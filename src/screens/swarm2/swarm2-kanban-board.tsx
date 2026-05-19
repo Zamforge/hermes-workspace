@@ -3,6 +3,14 @@
 import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { cn } from '@/lib/utils'
+import { TIER1_LABELS, resolveLabels, LabelPills } from '@/lib/kanban-labels'
+import {
+  OUTCOME_BADGE,
+  TimeBudgetBar,
+  RunningCardMeta,
+  BlockedCardMeta,
+  DoneCardMeta,
+} from '@/lib/task-enrichment'
 
 // ---- Types ----
 
@@ -117,58 +125,6 @@ type KanbanBackendPresentation = {
   dashboardUrl?: string
 }
 
-// ---- Two-Tier Labels ----
-
-type TaskLabel = {
-  tier1: string   // TIER1_LABELS id, e.g. 'zamforge'
-  tier2?: string  // sub-scope, e.g. 'NL'
-  color: string   // Tailwind bg-* class
-}
-
-const TIER1_LABELS = [
-  { id: 'smg', label: 'SMG', color: 'bg-blue-500' },
-  { id: 'zamforge', label: 'Zamforge', color: 'bg-purple-500' },
-  { id: 'hermes', label: 'Hermes', color: 'bg-emerald-500' },
-  { id: 'eos-amsterdam', label: 'EOS Amsterdam', color: 'bg-orange-500' },
-  { id: 'poliestetica', label: 'Poliestetica', color: 'bg-pink-500' },
-  { id: 'ideas', label: 'Ideas', color: 'bg-amber-500' },
-] as const
-
-// Parse one raw label string. Accepts both the tag convention ("label:Zamforge/NL")
-// and bare tier1 IDs ("zamforge") for backward compatibility.
-function parseTagLabel(raw: string): TaskLabel | null {
-  const stripped = raw.startsWith('label:') ? raw.slice(6) : raw
-  const slashIdx = stripped.indexOf('/')
-  const tier1Raw = (slashIdx >= 0 ? stripped.slice(0, slashIdx) : stripped).trim()
-  const tier2Raw = slashIdx >= 0 ? stripped.slice(slashIdx + 1).trim() : undefined
-  const tier1Id = tier1Raw.toLowerCase().replace(/\s+/g, '-')
-  const def = TIER1_LABELS.find((t) => t.id === tier1Id || t.label.toLowerCase() === tier1Raw.toLowerCase())
-  if (!def) return null
-  return { tier1: def.id, tier2: tier2Raw || undefined, color: def.color }
-}
-
-// Resolve structured labels for a card.
-// Priority: explicit label:* tags → bare tier1 IDs in labels[] → text inference fallback.
-function resolveLabels(card: SwarmKanbanCard): TaskLabel[] {
-  const rawLabels = card.labels ?? []
-  // Explicit label:* tags take priority
-  const tagLabels = rawLabels.filter((l) => l.startsWith('label:')).map(parseTagLabel).filter((l): l is TaskLabel => l !== null)
-  if (tagLabels.length > 0) return tagLabels
-  // Bare tier1 IDs (stored by prior inference round-trips)
-  const bareLabels = rawLabels.map(parseTagLabel).filter((l): l is TaskLabel => l !== null)
-  if (bareLabels.length > 0) return bareLabels
-  // Fall back to text inference (tier1 only)
-  const text = `${card.title} ${card.spec} ${card.assignedWorker ?? ''}`.toLowerCase()
-  const result: TaskLabel[] = []
-  if (text.includes('smg') || text.includes('investment')) result.push({ tier1: 'smg', color: 'bg-blue-500' })
-  if (text.includes('zamforge') || text.includes('scanner') || text.includes('enrichment')) result.push({ tier1: 'zamforge', color: 'bg-purple-500' })
-  if (text.includes('hermes') || text.includes('workspace') || text.includes('kanban') || text.includes('gateway') || text.includes('skill')) result.push({ tier1: 'hermes', color: 'bg-emerald-500' })
-  if (text.includes('eos amsterdam') || text.includes('wax') || text.includes('telos') || text.includes('libre') || text.includes('fio')) result.push({ tier1: 'eos-amsterdam', color: 'bg-orange-500' })
-  if (text.includes('poliestetica') || text.includes('tatiane')) result.push({ tier1: 'poliestetica', color: 'bg-pink-500' })
-  if (text.includes('idea') || text.includes('prototype') || text.includes('spike')) result.push({ tier1: 'ideas', color: 'bg-amber-500' })
-  return result
-}
-
 // ---- Utility helpers ----
 
 function isLoopbackDashboardUrl(value: string | null | undefined): boolean {
@@ -195,44 +151,6 @@ export function getKanbanBackendPresentation(backend: KanbanBackendMeta | null |
   return { badgeLabel: 'Local fallback', badgeTone: 'local', toastTitle: 'Using local Swarm Board', toastBody: backend.details || 'Hermes Kanban is not available yet. Cards stay local and the board will switch automatically when Hermes storage is detected.', title: backend.details ?? backend.path ?? 'Local Swarm Board fallback' }
 }
 
-function formatDuration(seconds: number | null | undefined): string {
-  if (!seconds || seconds < 0) return '—'
-  if (seconds < 60) return `${Math.round(seconds)}s`
-  if (seconds < 3600) {
-    const m = Math.floor(seconds / 60)
-    const s = Math.round(seconds % 60)
-    return s > 0 ? `${m}m ${s}s` : `${m}m`
-  }
-  if (seconds < 86400) {
-    const h = Math.floor(seconds / 3600)
-    const m = Math.round((seconds % 3600) / 60)
-    return m > 0 ? `${h}h ${m}m` : `${h}h`
-  }
-  const d = Math.floor(seconds / 86400)
-  const h = Math.round((seconds % 86400) / 3600)
-  return h > 0 ? `${d}d ${h}h` : `${d}d`
-}
-
-function formatAge(ms: number): string {
-  const seconds = Math.round((Date.now() - ms) / 1000)
-  return formatDuration(seconds) + ' ago'
-}
-
-function heartbeatFreshness(lastHeartbeat: number | null | undefined): 'fresh' | 'stale' | 'dead' | 'none' {
-  if (!lastHeartbeat) return 'none'
-  const ageMs = Date.now() - (lastHeartbeat > 1e12 ? lastHeartbeat : lastHeartbeat * 1000)
-  if (ageMs < 120_000) return 'fresh'    // < 2 min
-  if (ageMs < 600_000) return 'stale'    // < 10 min
-  return 'dead'
-}
-
-const HEARTBEAT_DOT: Record<string, string> = {
-  fresh: 'bg-emerald-500 animate-pulse',
-  stale: 'bg-amber-500',
-  dead: 'bg-red-500',
-  none: 'bg-slate-400',
-}
-
 // ---- Constants ----
 
 const LANES: Array<{ id: KanbanLane; label: string; hint: string }> = [
@@ -251,14 +169,6 @@ const LANE_TONE: Record<KanbanLane, string> = {
   review: 'border-violet-400/40 bg-violet-500/10 text-violet-700',
   blocked: 'border-red-400/40 bg-red-500/10 text-red-700',
   done: 'border-green-400/40 bg-green-500/10 text-green-700',
-}
-
-const OUTCOME_BADGE: Record<string, { label: string; cls: string }> = {
-  completed: { label: '✓ Done', cls: 'bg-emerald-500/15 text-emerald-700 border-emerald-400/30' },
-  timed_out: { label: '⏱ Timeout', cls: 'bg-amber-500/15 text-amber-700 border-amber-400/30' },
-  crashed: { label: '💥 Crashed', cls: 'bg-red-500/15 text-red-700 border-red-400/30' },
-  blocked: { label: '🚫 Blocked', cls: 'bg-orange-500/15 text-orange-700 border-orange-400/30' },
-  protocol_violation: { label: '⚠ Violation', cls: 'bg-rose-500/15 text-rose-700 border-rose-400/30' },
 }
 
 // ---- API calls ----
@@ -302,107 +212,6 @@ function workerLabel(workers: Array<KanbanWorker>, workerId: string | null): str
   if (!workerId) return 'Unassigned'
   const worker = workers.find((item) => item.id === workerId)
   return worker?.displayName || workerId
-}
-
-// ---- Time budget bar ----
-
-function TimeBudgetBar({ card }: { card: SwarmKanbanCard }) {
-  const max = card.maxRuntimeSeconds
-  const elapsed = card.age?.startedAgeSeconds
-  if (!max || !elapsed) return null
-  const pct = Math.min(100, Math.round((elapsed / max) * 100))
-  const tone = pct > 90 ? 'bg-red-500' : pct > 70 ? 'bg-amber-500' : 'bg-emerald-500'
-  return (
-    <div className="mt-2">
-      <div className="flex items-center justify-between text-[9px] text-[var(--theme-muted)]">
-        <span>{formatDuration(elapsed)} elapsed</span>
-        <span>{pct}% of {formatDuration(max)}</span>
-      </div>
-      <div className="mt-0.5 h-1 w-full rounded-full bg-[var(--theme-border)]">
-        <div className={cn('h-1 rounded-full transition-all', tone)} style={{ width: `${pct}%` }} />
-      </div>
-    </div>
-  )
-}
-
-// ---- Running card enrichment ----
-
-function RunningCardMeta({ card }: { card: SwarmKanbanCard }) {
-  const freshness = heartbeatFreshness(card.lastHeartbeatAt)
-  return (
-    <div className="mt-2 space-y-1">
-      <div className="flex items-center gap-2 text-[10px] text-[var(--theme-muted)]">
-        <span className={cn('inline-block h-1.5 w-1.5 rounded-full', HEARTBEAT_DOT[freshness])} title={`Heartbeat: ${freshness}`} />
-        {card.age?.startedAgeSeconds ? <span className="font-medium">Running {formatDuration(card.age.startedAgeSeconds)}</span> : null}
-        {card.workerPid ? <span>• PID {card.workerPid}</span> : null}
-      </div>
-      <TimeBudgetBar card={card} />
-      {card.latestSummary ? <p className="mt-1 line-clamp-2 text-[10px] italic text-[var(--theme-muted-2)]">{card.latestSummary}</p> : null}
-    </div>
-  )
-}
-
-// ---- Blocked card enrichment ----
-
-function BlockedCardMeta({ card }: { card: SwarmKanbanCard }) {
-  const failures = card.consecutiveFailures ?? 0
-  return (
-    <div className="mt-2 space-y-1">
-      {card.latestSummary ? (
-        <div className="rounded-lg border border-red-400/20 bg-red-500/5 px-2 py-1.5 text-[10px] text-red-700">
-          <span className="font-semibold">Block reason: </span>{card.latestSummary}
-        </div>
-      ) : null}
-      {failures > 0 ? (
-        <div className="flex items-center gap-1.5 text-[10px] text-red-600">
-          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500/15 px-1 text-[9px] font-bold">{failures}</span>
-          <span>consecutive failure{failures > 1 ? 's' : ''}</span>
-          {card.lastFailureError ? <span className="truncate text-[9px] text-red-500/70" title={card.lastFailureError}>— {card.lastFailureError}</span> : null}
-        </div>
-      ) : null}
-      {card.diagnostics?.map((d, i) => (
-        <div key={i} className={cn('rounded-lg border px-2 py-1 text-[10px]', d.severity === 'error' ? 'border-red-400/20 bg-red-500/5 text-red-600' : 'border-amber-400/20 bg-amber-500/5 text-amber-700')}>
-          {d.title}
-        </div>
-      ))}
-    </div>
-  )
-}
-
-// ---- Done card enrichment ----
-
-function DoneCardMeta({ card }: { card: SwarmKanbanCard }) {
-  const outcome = card.latestRun?.outcome ?? 'completed'
-  const badge = OUTCOME_BADGE[outcome] ?? OUTCOME_BADGE.completed
-  const duration = card.age?.timeToCompleteSeconds
-  return (
-    <div className="mt-2 space-y-1">
-      <div className="flex items-center gap-2">
-        <span className={cn('inline-block rounded-full border px-1.5 py-0.5 text-[9px] font-semibold', badge.cls)}>{badge.label}</span>
-        {duration ? <span className="text-[9px] text-[var(--theme-muted)]">Completed in {formatDuration(duration)}</span> : null}
-      </div>
-      {card.latestSummary ? <p className="mt-1 line-clamp-2 text-[10px] text-[var(--theme-muted-2)]">{card.latestSummary}</p> : null}
-    </div>
-  )
-}
-
-// ---- Label pills ----
-
-function LabelPills({ labels }: { labels: TaskLabel[] }) {
-  if (!labels.length) return null
-  return (
-    <div className="mt-2 flex flex-wrap gap-1">
-      {labels.map((label, i) => {
-        const def = TIER1_LABELS.find((t) => t.id === label.tier1)
-        return (
-          <span key={i} className={cn('inline-flex items-center rounded-full px-1.5 py-0.5 text-[9px] font-medium text-white', label.color)}>
-            {def?.label ?? label.tier1}
-            {label.tier2 ? <span className="ml-0.5 opacity-75">/ {label.tier2}</span> : null}
-          </span>
-        )
-      })}
-    </div>
-  )
 }
 
 // ---- Card detail drawer ----
@@ -603,7 +412,7 @@ export function Swarm2KanbanBoard({
   const filteredCards = useMemo(() => {
     if (!filterTier1) return allCards
     return allCards.filter((c) => {
-      const labels = resolveLabels(c)
+      const labels = resolveLabels(c.labels ?? [], `${c.title} ${c.spec} ${c.assignedWorker ?? ''}`)
       return labels.some((l) => l.tier1 === filterTier1 && (!filterTier2 || l.tier2 === filterTier2))
     })
   }, [allCards, filterTier1, filterTier2])
@@ -630,7 +439,7 @@ export function Swarm2KanbanBoard({
     const counts = new Map<string, number>()
     for (const card of allCards) {
       const seen = new Set<string>()
-      for (const l of resolveLabels(card)) {
+      for (const l of resolveLabels(card.labels ?? [], `${card.title} ${card.spec} ${card.assignedWorker ?? ''}`)) {
         if (!seen.has(l.tier1)) { seen.add(l.tier1); counts.set(l.tier1, (counts.get(l.tier1) ?? 0) + 1) }
       }
     }
@@ -642,7 +451,7 @@ export function Swarm2KanbanBoard({
     if (!filterTier1) return new Map<string, number>()
     const counts = new Map<string, number>()
     for (const card of allCards) {
-      for (const l of resolveLabels(card)) {
+      for (const l of resolveLabels(card.labels ?? [], `${card.title} ${card.spec} ${card.assignedWorker ?? ''}`)) {
         if (l.tier1 === filterTier1 && l.tier2) {
           counts.set(l.tier2, (counts.get(l.tier2) ?? 0) + 1)
         }
@@ -847,12 +656,33 @@ export function Swarm2KanbanBoard({
                     <div className="text-sm font-semibold leading-snug text-[var(--theme-text)]">{card.title}</div>
 
                     {/* Inline labels */}
-                    <LabelPills labels={resolveLabels(card)} />
+                    <LabelPills labels={resolveLabels(card.labels ?? [], `${card.title} ${card.spec} ${card.assignedWorker ?? ''}`)} />
 
                     {/* Status-specific enrichment */}
-                    {card.status === 'running' ? <RunningCardMeta card={card} /> : null}
-                    {card.status === 'blocked' ? <BlockedCardMeta card={card} /> : null}
-                    {card.status === 'done' ? <DoneCardMeta card={card} /> : null}
+                    {card.status === 'running' ? (
+                      <RunningCardMeta
+                        lastHeartbeatAt={card.lastHeartbeatAt}
+                        workerPid={card.workerPid}
+                        startedAgeSeconds={card.age?.startedAgeSeconds}
+                        maxRuntimeSeconds={card.maxRuntimeSeconds}
+                        latestSummary={card.latestSummary}
+                      />
+                    ) : null}
+                    {card.status === 'blocked' ? (
+                      <BlockedCardMeta
+                        latestSummary={card.latestSummary}
+                        consecutiveFailures={card.consecutiveFailures}
+                        lastFailureError={card.lastFailureError}
+                        diagnostics={card.diagnostics}
+                      />
+                    ) : null}
+                    {card.status === 'done' ? (
+                      <DoneCardMeta
+                        outcome={card.latestRun?.outcome}
+                        durationSeconds={card.age?.timeToCompleteSeconds}
+                        latestSummary={card.latestSummary}
+                      />
+                    ) : null}
 
                     {/* Spec (for non-enriched states) */}
                     {card.status !== 'running' && card.status !== 'blocked' && card.status !== 'done' && card.spec ? (
