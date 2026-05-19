@@ -56,6 +56,7 @@ import { Route as ApiSwarmOrchestratorLoopRouteImport } from './routes/api/swarm
 import { Route as ApiSwarmMissionsRouteImport } from './routes/api/swarm-missions'
 import { Route as ApiSwarmMemoryRouteImport } from './routes/api/swarm-memory'
 import { Route as ApiSwarmLifecycleRouteImport } from './routes/api/swarm-lifecycle'
+import { Route as ApiSwarmKanbanDetailRouteImport } from './routes/api/swarm-kanban-detail'
 import { Route as ApiSwarmKanbanRouteImport } from './routes/api/swarm-kanban'
 import { Route as ApiSwarmHealthRouteImport } from './routes/api/swarm-health'
 import { Route as ApiSwarmEnvironmentRouteImport } from './routes/api/swarm-environment'
@@ -390,6 +391,11 @@ const ApiSwarmMemoryRoute = ApiSwarmMemoryRouteImport.update({
 const ApiSwarmLifecycleRoute = ApiSwarmLifecycleRouteImport.update({
   id: '/api/swarm-lifecycle',
   path: '/api/swarm-lifecycle',
+  getParentRoute: () => rootRouteImport,
+} as any)
+const ApiSwarmKanbanDetailRoute = ApiSwarmKanbanDetailRouteImport.update({
+  id: '/api/swarm-kanban-detail',
+  path: '/api/swarm-kanban-detail',
   getParentRoute: () => rootRouteImport,
 } as any)
 const ApiSwarmKanbanRoute = ApiSwarmKanbanRouteImport.update({
@@ -967,6 +973,7 @@ export interface FileRoutesByFullPath {
   '/api/swarm-environment': typeof ApiSwarmEnvironmentRoute
   '/api/swarm-health': typeof ApiSwarmHealthRoute
   '/api/swarm-kanban': typeof ApiSwarmKanbanRoute
+  '/api/swarm-kanban-detail': typeof ApiSwarmKanbanDetailRoute
   '/api/swarm-lifecycle': typeof ApiSwarmLifecycleRoute
   '/api/swarm-memory': typeof ApiSwarmMemoryRouteWithChildren
   '/api/swarm-missions': typeof ApiSwarmMissionsRoute
@@ -1114,6 +1121,7 @@ export interface FileRoutesByTo {
   '/api/swarm-environment': typeof ApiSwarmEnvironmentRoute
   '/api/swarm-health': typeof ApiSwarmHealthRoute
   '/api/swarm-kanban': typeof ApiSwarmKanbanRoute
+  '/api/swarm-kanban-detail': typeof ApiSwarmKanbanDetailRoute
   '/api/swarm-lifecycle': typeof ApiSwarmLifecycleRoute
   '/api/swarm-memory': typeof ApiSwarmMemoryRouteWithChildren
   '/api/swarm-missions': typeof ApiSwarmMissionsRoute
@@ -1263,6 +1271,7 @@ export interface FileRoutesById {
   '/api/swarm-environment': typeof ApiSwarmEnvironmentRoute
   '/api/swarm-health': typeof ApiSwarmHealthRoute
   '/api/swarm-kanban': typeof ApiSwarmKanbanRoute
+  '/api/swarm-kanban-detail': typeof ApiSwarmKanbanDetailRoute
   '/api/swarm-lifecycle': typeof ApiSwarmLifecycleRoute
   '/api/swarm-memory': typeof ApiSwarmMemoryRouteWithChildren
   '/api/swarm-missions': typeof ApiSwarmMissionsRoute
@@ -1413,6 +1422,7 @@ export interface FileRouteTypes {
     | '/api/swarm-environment'
     | '/api/swarm-health'
     | '/api/swarm-kanban'
+    | '/api/swarm-kanban-detail'
     | '/api/swarm-lifecycle'
     | '/api/swarm-memory'
     | '/api/swarm-missions'
@@ -1560,6 +1570,7 @@ export interface FileRouteTypes {
     | '/api/swarm-environment'
     | '/api/swarm-health'
     | '/api/swarm-kanban'
+    | '/api/swarm-kanban-detail'
     | '/api/swarm-lifecycle'
     | '/api/swarm-memory'
     | '/api/swarm-missions'
@@ -1708,6 +1719,7 @@ export interface FileRouteTypes {
     | '/api/swarm-environment'
     | '/api/swarm-health'
     | '/api/swarm-kanban'
+    | '/api/swarm-kanban-detail'
     | '/api/swarm-lifecycle'
     | '/api/swarm-memory'
     | '/api/swarm-missions'
@@ -1857,6 +1869,7 @@ export interface RootRouteChildren {
   ApiSwarmEnvironmentRoute: typeof ApiSwarmEnvironmentRoute
   ApiSwarmHealthRoute: typeof ApiSwarmHealthRoute
   ApiSwarmKanbanRoute: typeof ApiSwarmKanbanRoute
+  ApiSwarmKanbanDetailRoute: typeof ApiSwarmKanbanDetailRoute
   ApiSwarmLifecycleRoute: typeof ApiSwarmLifecycleRoute
   ApiSwarmMemoryRoute: typeof ApiSwarmMemoryRouteWithChildren
   ApiSwarmMissionsRoute: typeof ApiSwarmMissionsRoute
@@ -2231,6 +2244,13 @@ declare module '@tanstack/react-router' {
       path: '/api/swarm-lifecycle'
       fullPath: '/api/swarm-lifecycle'
       preLoaderRoute: typeof ApiSwarmLifecycleRouteImport
+      parentRoute: typeof rootRouteImport
+    }
+    '/api/swarm-kanban-detail': {
+      id: '/api/swarm-kanban-detail'
+      path: '/api/swarm-kanban-detail'
+      fullPath: '/api/swarm-kanban-detail'
+      preLoaderRoute: typeof ApiSwarmKanbanDetailRouteImport
       parentRoute: typeof rootRouteImport
     }
     '/api/swarm-kanban': {
@@ -3202,6 +3222,7 @@ const rootRouteChildren: RootRouteChildren = {
   ApiSwarmEnvironmentRoute: ApiSwarmEnvironmentRoute,
   ApiSwarmHealthRoute: ApiSwarmHealthRoute,
   ApiSwarmKanbanRoute: ApiSwarmKanbanRoute,
+  ApiSwarmKanbanDetailRoute: ApiSwarmKanbanDetailRoute,
   ApiSwarmLifecycleRoute: ApiSwarmLifecycleRoute,
   ApiSwarmMemoryRoute: ApiSwarmMemoryRouteWithChildren,
   ApiSwarmMissionsRoute: ApiSwarmMissionsRoute,

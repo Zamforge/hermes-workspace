@@ -44,6 +44,41 @@ export type DashboardKanbanTask = {
   completed_at?: number | null
   workspace_kind?: string | null
   workspace_path?: string | null
+  // Operational fields — available from the Hermes kanban plugin
+  last_heartbeat_at?: number | null
+  worker_pid?: number | null
+  max_runtime_seconds?: number | null
+  consecutive_failures?: number | null
+  last_failure_error?: string | null
+  max_retries?: number | null
+  current_run_id?: number | null
+  result?: string | null
+  tenant?: string | null
+  skills?: string | null
+  age?: {
+    created_age_seconds?: number | null
+    started_age_seconds?: number | null
+    time_to_complete_seconds?: number | null
+  } | null
+  latest_summary?: string | null
+  link_counts?: {
+    parents?: number | null
+    children?: number | null
+  } | null
+  comment_count?: number | null
+  progress?: string | null
+  diagnostics?: Array<{
+    kind: string
+    severity: string
+    title: string
+    detail?: string | null
+    count?: number | null
+    data?: Record<string, unknown> | null
+  }> | null
+  warnings?: {
+    count?: number | null
+    highest_severity?: string | null
+  } | null
 }
 
 export type DashboardKanbanBoardResponse = {
@@ -200,4 +235,64 @@ export function listDashboardKanbanBoards(): Promise<{
   current: string
 }> {
   return dashboardFetch('/api/plugins/kanban/boards')
+}
+
+// ---- Task detail types (comments, runs, events) ----
+
+export type DashboardKanbanComment = {
+  id: number
+  task_id: string
+  author: string
+  body: string
+  created_at: number
+}
+
+export type DashboardKanbanRun = {
+  id: number
+  task_id: string
+  profile: string
+  step_key?: string | null
+  status: string
+  worker_pid?: number | null
+  max_runtime_seconds?: number | null
+  last_heartbeat_at?: number | null
+  started_at?: number | null
+  ended_at?: number | null
+  outcome?: string | null
+  summary?: string | null
+  metadata?: Record<string, unknown> | null
+  error?: string | null
+}
+
+export type DashboardKanbanEvent = {
+  id: number
+  task_id: string
+  kind: string
+  payload?: Record<string, unknown> | null
+  created_at: number
+  run_id?: number | null
+}
+
+export type DashboardKanbanTaskDetail = {
+  task: DashboardKanbanTask
+  comments: DashboardKanbanComment[]
+  runs: DashboardKanbanRun[]
+  events: DashboardKanbanEvent[]
+}
+
+/** Fetch full task detail including comments, runs, and events. */
+export async function fetchDashboardKanbanTaskDetail(
+  taskId: string,
+  board?: string,
+): Promise<DashboardKanbanTaskDetail | null> {
+  try {
+    return await dashboardFetch<DashboardKanbanTaskDetail>(
+      `/api/plugins/kanban/tasks/${encodeURIComponent(taskId)}`,
+      {},
+      board ? { board } : {},
+    )
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('→ 404')) return null
+    throw err
+  }
 }

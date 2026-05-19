@@ -23,6 +23,31 @@ export type SwarmKanbanCard = {
   children?: string[]
   latestRun?: { summary?: string | null; outcome?: string | null; status?: string | null } | null
   source?: string
+  // Operational enrichment fields
+  lastHeartbeatAt?: number | null
+  workerPid?: number | null
+  maxRuntimeSeconds?: number | null
+  consecutiveFailures?: number | null
+  lastFailureError?: string | null
+  latestSummary?: string | null
+  commentCount?: number | null
+  linkCounts?: { parents?: number | null; children?: number | null } | null
+  age?: {
+    createdAgeSeconds?: number | null
+    startedAgeSeconds?: number | null
+    timeToCompleteSeconds?: number | null
+  } | null
+  diagnostics?: Array<{
+    kind: string
+    severity: string
+    title: string
+    detail?: string | null
+    count?: number | null
+  }> | null
+  warningCount?: number | null
+  highestSeverity?: string | null
+  /** Two-tier label: "Tier1/Tier2" or just "Tier1" */
+  labels?: string[]
 }
 
 type SwarmKanbanFile = { cards: SwarmKanbanCard[] }

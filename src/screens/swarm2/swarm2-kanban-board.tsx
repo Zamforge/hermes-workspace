@@ -1,8 +1,10 @@
 'use client'
 
-import { useEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useMemo, useRef, useState, useCallback } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { cn } from '@/lib/utils'
+
+// ---- Types ----
 
 type KanbanLane = 'backlog' | 'ready' | 'running' | 'review' | 'blocked' | 'done'
 
@@ -19,6 +21,62 @@ type SwarmKanbanCard = {
   createdBy: string
   createdAt: number
   updatedAt: number
+  parents?: string[]
+  children?: string[]
+  latestRun?: { summary?: string | null; outcome?: string | null; status?: string | null } | null
+  source?: string
+  // Operational enrichment
+  lastHeartbeatAt?: number | null
+  workerPid?: number | null
+  maxRuntimeSeconds?: number | null
+  consecutiveFailures?: number | null
+  lastFailureError?: string | null
+  latestSummary?: string | null
+  commentCount?: number | null
+  linkCounts?: { parents?: number | null; children?: number | null } | null
+  age?: {
+    createdAgeSeconds?: number | null
+    startedAgeSeconds?: number | null
+    timeToCompleteSeconds?: number | null
+  } | null
+  diagnostics?: Array<{
+    kind: string
+    severity: string
+    title: string
+    detail?: string | null
+    count?: number | null
+  }> | null
+  warningCount?: number | null
+  highestSeverity?: string | null
+  labels?: string[]
+}
+
+type TaskDetailRun = {
+  id: number
+  profile: string
+  status: string
+  outcome?: string | null
+  summary?: string | null
+  metadata?: Record<string, unknown> | null
+  error?: string | null
+  started_at?: number | null
+  ended_at?: number | null
+  worker_pid?: number | null
+}
+
+type TaskDetailComment = {
+  id: number
+  author: string
+  body: string
+  created_at: number
+}
+
+type TaskDetailEvent = {
+  id: number
+  kind: string
+  payload?: Record<string, unknown> | null
+  created_at: number
+  run_id?: number | null
 }
 
 type KanbanWorker = {
@@ -56,9 +114,44 @@ type KanbanBackendPresentation = {
   toastTitle: string
   toastBody: string
   title: string | undefined
-  /** When set, the badge becomes a deep-link to a dashboard that is safe/reachable from the current browser. */
   dashboardUrl?: string
 }
+
+// ---- Two-Tier Labels ----
+
+const TIER1_LABELS = [
+  { id: 'smg', label: 'SMG', color: 'bg-blue-500' },
+  { id: 'zamforge', label: 'Zamforge', color: 'bg-purple-500' },
+  { id: 'hermes', label: 'Hermes', color: 'bg-emerald-500' },
+  { id: 'eos-amsterdam', label: 'EOS Amsterdam', color: 'bg-orange-500' },
+  { id: 'poliestetica', label: 'Poliestetica', color: 'bg-pink-500' },
+  { id: 'ideas', label: 'Ideas', color: 'bg-amber-500' },
+] as const
+
+const TIER2_MAP: Record<string, string[]> = {
+  smg: ['investments', 'operations', 'governance'],
+  zamforge: ['scanner', 'enrichment', 'data-ops'],
+  hermes: ['workspace', 'agent', 'skills', 'kanban', 'gateway'],
+  'eos-amsterdam': ['wax', 'telos', 'libre', 'fio', 'eos', 'xpr'],
+  poliestetica: ['marketing', 'operations'],
+  ideas: ['research', 'prototype'],
+}
+
+function inferLabelsFromCard(card: SwarmKanbanCard): string[] {
+  const labels: string[] = []
+  if (card.labels && card.labels.length > 0) return card.labels
+  const text = `${card.title} ${card.spec} ${card.assignedWorker ?? ''}`.toLowerCase()
+  // Tier 1 inference
+  if (text.includes('smg') || text.includes('investment')) labels.push('smg')
+  if (text.includes('zamforge') || text.includes('scanner') || text.includes('enrichment')) labels.push('zamforge')
+  if (text.includes('hermes') || text.includes('workspace') || text.includes('kanban') || text.includes('gateway') || text.includes('skill')) labels.push('hermes')
+  if (text.includes('eos amsterdam') || text.includes('wax') || text.includes('telos') || text.includes('libre') || text.includes('fio')) labels.push('eos-amsterdam')
+  if (text.includes('poliestetica') || text.includes('tatiane')) labels.push('poliestetica')
+  if (text.includes('idea') || text.includes('prototype') || text.includes('spike')) labels.push('ideas')
+  return labels
+}
+
+// ---- Utility helpers ----
 
 function isLoopbackDashboardUrl(value: string | null | undefined): boolean {
   if (!value) return false
@@ -72,55 +165,47 @@ function isLoopbackDashboardUrl(value: string | null | undefined): boolean {
 
 export function getKanbanBackendPresentation(backend: KanbanBackendMeta | null | undefined): KanbanBackendPresentation {
   if (!backend) {
-    return {
-      badgeLabel: 'Detecting board',
-      badgeTone: 'unknown',
-      toastTitle: 'Detecting Swarm Board backend',
-      toastBody: 'Checking Hermes Kanban before falling back locally.',
-      title: undefined,
-    }
+    return { badgeLabel: 'Detecting board', badgeTone: 'unknown', toastTitle: 'Detecting Swarm Board backend', toastBody: 'Checking Hermes Kanban before falling back locally.', title: undefined }
   }
   if (backend.id === 'hermes-proxy' && backend.detected) {
-    // Backend.path is the dashboard origin. Do not deep-link to loopback
-    // origins (127.0.0.1/localhost): in a remote browser that points at the
-    // user's own device, not the VPS. The board still syncs via Workspace's
-    // server-side proxy, so the safe UI is to show a non-clickable status.
-    const dashboardUrl =
-      typeof backend.path === 'string' &&
-      backend.path.startsWith('http') &&
-      !isLoopbackDashboardUrl(backend.path)
-        ? `${backend.path.replace(/\/+$/, '')}/kanban`
-        : undefined
-    return {
-      badgeLabel: 'Synced • Hermes',
-      badgeTone: 'hermes-proxy',
-      toastTitle: 'Synced with Hermes Dashboard',
-      toastBody:
-        'Cards and status changes round-trip through the Hermes Dashboard kanban plugin. Single source of truth, dispatcher-aware.',
-      title:
-        backend.details ??
-        backend.path ??
-        'Hermes Dashboard kanban plugin detected',
-      dashboardUrl,
-    }
+    const dashboardUrl = typeof backend.path === 'string' && backend.path.startsWith('http') && !isLoopbackDashboardUrl(backend.path) ? `${backend.path.replace(/\/+$/, '')}/kanban` : undefined
+    return { badgeLabel: 'Synced • Hermes', badgeTone: 'hermes-proxy', toastTitle: 'Synced with Hermes Dashboard', toastBody: 'Cards and status changes round-trip through the Hermes Dashboard kanban plugin. Single source of truth, dispatcher-aware.', title: backend.details ?? backend.path ?? 'Hermes Dashboard kanban plugin detected', dashboardUrl }
   }
   if (backend.id === 'claude' && backend.detected) {
-    return {
-      badgeLabel: 'Shared board',
-      badgeTone: 'claude',
-      toastTitle: 'Board connected',
-      toastBody: 'Cards and status changes are using the canonical Kanban store.',
-      title: backend.details ?? backend.path ?? 'Canonical Kanban store detected',
-    }
+    return { badgeLabel: 'Shared board', badgeTone: 'claude', toastTitle: 'Board connected', toastBody: 'Cards and status changes are using the canonical Kanban store.', title: backend.details ?? backend.path ?? 'Canonical Kanban store detected' }
   }
-  return {
-    badgeLabel: 'Local fallback',
-    badgeTone: 'local',
-    toastTitle: 'Using local Swarm Board',
-    toastBody: backend.details || 'Hermes Kanban is not available yet. Cards stay local and the board will switch automatically when Hermes storage is detected.',
-    title: backend.details ?? backend.path ?? 'Local Swarm Board fallback',
-  }
+  return { badgeLabel: 'Local fallback', badgeTone: 'local', toastTitle: 'Using local Swarm Board', toastBody: backend.details || 'Hermes Kanban is not available yet. Cards stay local and the board will switch automatically when Hermes storage is detected.', title: backend.details ?? backend.path ?? 'Local Swarm Board fallback' }
 }
+
+function formatDuration(seconds: number | null | undefined): string {
+  if (!seconds || seconds < 0) return '—'
+  if (seconds < 60) return `${Math.round(seconds)}s`
+  if (seconds < 3600) return `${Math.round(seconds / 60)}m`
+  if (seconds < 86400) return `${Math.round(seconds / 3600 * 10) / 10}h`
+  return `${Math.round(seconds / 86400 * 10) / 10}d`
+}
+
+function formatAge(ms: number): string {
+  const seconds = Math.round((Date.now() - ms) / 1000)
+  return formatDuration(seconds) + ' ago'
+}
+
+function heartbeatFreshness(lastHeartbeat: number | null | undefined): 'fresh' | 'stale' | 'dead' | 'none' {
+  if (!lastHeartbeat) return 'none'
+  const ageMs = Date.now() - (lastHeartbeat > 1e12 ? lastHeartbeat : lastHeartbeat * 1000)
+  if (ageMs < 120_000) return 'fresh'    // < 2 min
+  if (ageMs < 600_000) return 'stale'    // < 10 min
+  return 'dead'
+}
+
+const HEARTBEAT_DOT: Record<string, string> = {
+  fresh: 'bg-emerald-500 animate-pulse',
+  stale: 'bg-amber-500',
+  dead: 'bg-red-500',
+  none: 'bg-slate-400',
+}
+
+// ---- Constants ----
 
 const LANES: Array<{ id: KanbanLane; label: string; hint: string }> = [
   { id: 'backlog', label: 'Backlog', hint: 'Captured, not committed' },
@@ -140,51 +225,49 @@ const LANE_TONE: Record<KanbanLane, string> = {
   done: 'border-green-400/40 bg-green-500/10 text-green-700',
 }
 
+const OUTCOME_BADGE: Record<string, { label: string; cls: string }> = {
+  completed: { label: '✓ Done', cls: 'bg-emerald-500/15 text-emerald-700 border-emerald-400/30' },
+  timed_out: { label: '⏱ Timeout', cls: 'bg-amber-500/15 text-amber-700 border-amber-400/30' },
+  crashed: { label: '💥 Crashed', cls: 'bg-red-500/15 text-red-700 border-red-400/30' },
+  blocked: { label: '🚫 Blocked', cls: 'bg-orange-500/15 text-orange-700 border-orange-400/30' },
+  protocol_violation: { label: '⚠ Violation', cls: 'bg-rose-500/15 text-rose-700 border-rose-400/30' },
+}
+
+// ---- API calls ----
+
 async function fetchKanbanCards(): Promise<{ cards: Array<SwarmKanbanCard>; backend: KanbanBackendMeta | null }> {
   const res = await fetch('/api/swarm-kanban')
   if (!res.ok) throw new Error(`Kanban request failed: ${res.status}`)
   const data = (await res.json()) as KanbanResponse
-  return {
-    cards: Array.isArray(data.cards) ? data.cards : [],
-    backend: data.backend ?? null,
-  }
+  return { cards: Array.isArray(data.cards) ? data.cards : [], backend: data.backend ?? null }
+}
+
+async function fetchTaskDetail(taskId: string): Promise<{ task: SwarmKanbanCard; comments: TaskDetailComment[]; runs: TaskDetailRun[]; events: TaskDetailEvent[] } | null> {
+  const res = await fetch(`/api/swarm-kanban-detail?id=${encodeURIComponent(taskId)}`)
+  if (!res.ok) return null
+  const data = await res.json()
+  return data.ok ? data : null
 }
 
 async function createKanbanCard(input: {
-  title: string
-  spec: string
-  acceptanceCriteria: Array<string>
-  assignedWorker: string | null
-  reviewer: string | null
-  status: KanbanLane
-  missionId: string | null
+  title: string; spec: string; acceptanceCriteria: Array<string>
+  assignedWorker: string | null; reviewer: string | null; status: KanbanLane; missionId: string | null
 }): Promise<SwarmKanbanCard> {
-  const res = await fetch('/api/swarm-kanban', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify(input),
-  })
+  const res = await fetch('/api/swarm-kanban', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(input) })
   const data = await res.json().catch(() => ({}))
   if (!res.ok || data?.ok === false) throw new Error(data?.error || `Kanban create failed: ${res.status}`)
   return data.card
 }
 
 async function updateKanbanCard(id: string, updates: Partial<SwarmKanbanCard>): Promise<SwarmKanbanCard> {
-  const res = await fetch('/api/swarm-kanban', {
-    method: 'PATCH',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ id, ...updates }),
-  })
+  const res = await fetch('/api/swarm-kanban', { method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ id, ...updates }) })
   const data = await res.json().catch(() => ({}))
   if (!res.ok || data?.ok === false) throw new Error(data?.error || `Kanban update failed: ${res.status}`)
   return data.card
 }
 
 function splitCriteria(value: string): Array<string> {
-  return value
-    .split('\n')
-    .map((line) => line.replace(/^[-*]\s*/, '').trim())
-    .filter(Boolean)
+  return value.split('\n').map((line) => line.replace(/^[-*]\s*/, '').trim()).filter(Boolean)
 }
 
 function workerLabel(workers: Array<KanbanWorker>, workerId: string | null): string {
@@ -192,6 +275,231 @@ function workerLabel(workers: Array<KanbanWorker>, workerId: string | null): str
   const worker = workers.find((item) => item.id === workerId)
   return worker?.displayName || workerId
 }
+
+// ---- Time budget bar ----
+
+function TimeBudgetBar({ card }: { card: SwarmKanbanCard }) {
+  const max = card.maxRuntimeSeconds
+  const elapsed = card.age?.startedAgeSeconds
+  if (!max || !elapsed) return null
+  const pct = Math.min(100, Math.round((elapsed / max) * 100))
+  const tone = pct > 90 ? 'bg-red-500' : pct > 70 ? 'bg-amber-500' : 'bg-emerald-500'
+  return (
+    <div className="mt-2">
+      <div className="flex items-center justify-between text-[9px] text-[var(--theme-muted)]">
+        <span>{formatDuration(elapsed)} elapsed</span>
+        <span>{pct}% of {formatDuration(max)}</span>
+      </div>
+      <div className="mt-0.5 h-1 w-full rounded-full bg-[var(--theme-border)]">
+        <div className={cn('h-1 rounded-full transition-all', tone)} style={{ width: `${pct}%` }} />
+      </div>
+    </div>
+  )
+}
+
+// ---- Running card enrichment ----
+
+function RunningCardMeta({ card }: { card: SwarmKanbanCard }) {
+  const freshness = heartbeatFreshness(card.lastHeartbeatAt)
+  return (
+    <div className="mt-2 space-y-1">
+      <div className="flex items-center gap-2 text-[10px] text-[var(--theme-muted)]">
+        <span className={cn('inline-block h-1.5 w-1.5 rounded-full', HEARTBEAT_DOT[freshness])} title={`Heartbeat: ${freshness}`} />
+        <span>PID {card.workerPid ?? '—'}</span>
+        {card.age?.startedAgeSeconds ? <span>• {formatDuration(card.age.startedAgeSeconds)} elapsed</span> : null}
+      </div>
+      <TimeBudgetBar card={card} />
+      {card.latestSummary ? <p className="mt-1 line-clamp-2 text-[10px] italic text-[var(--theme-muted-2)]">{card.latestSummary}</p> : null}
+    </div>
+  )
+}
+
+// ---- Blocked card enrichment ----
+
+function BlockedCardMeta({ card }: { card: SwarmKanbanCard }) {
+  const failures = card.consecutiveFailures ?? 0
+  return (
+    <div className="mt-2 space-y-1">
+      {card.latestSummary ? (
+        <div className="rounded-lg border border-red-400/20 bg-red-500/5 px-2 py-1.5 text-[10px] text-red-700">
+          <span className="font-semibold">Block reason: </span>{card.latestSummary}
+        </div>
+      ) : null}
+      {failures > 0 ? (
+        <div className="flex items-center gap-1.5 text-[10px] text-red-600">
+          <span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500/15 px-1 text-[9px] font-bold">{failures}</span>
+          <span>consecutive failure{failures > 1 ? 's' : ''}</span>
+          {card.lastFailureError ? <span className="truncate text-[9px] text-red-500/70" title={card.lastFailureError}>— {card.lastFailureError}</span> : null}
+        </div>
+      ) : null}
+      {card.diagnostics?.map((d, i) => (
+        <div key={i} className={cn('rounded-lg border px-2 py-1 text-[10px]', d.severity === 'error' ? 'border-red-400/20 bg-red-500/5 text-red-600' : 'border-amber-400/20 bg-amber-500/5 text-amber-700')}>
+          {d.title}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+// ---- Done card enrichment ----
+
+function DoneCardMeta({ card }: { card: SwarmKanbanCard }) {
+  const outcome = card.latestRun?.outcome ?? 'completed'
+  const badge = OUTCOME_BADGE[outcome] ?? OUTCOME_BADGE.completed
+  const duration = card.age?.timeToCompleteSeconds
+  return (
+    <div className="mt-2 space-y-1">
+      <div className="flex items-center gap-2">
+        <span className={cn('inline-block rounded-full border px-1.5 py-0.5 text-[9px] font-semibold', badge.cls)}>{badge.label}</span>
+        {duration ? <span className="text-[9px] text-[var(--theme-muted)]">in {formatDuration(duration)}</span> : null}
+      </div>
+      {card.latestSummary ? <p className="mt-1 line-clamp-2 text-[10px] text-[var(--theme-muted-2)]">{card.latestSummary}</p> : null}
+    </div>
+  )
+}
+
+// ---- Label pills ----
+
+function LabelPills({ labels }: { labels: string[] }) {
+  if (!labels.length) return null
+  return (
+    <div className="mt-2 flex flex-wrap gap-1">
+      {labels.map((label) => {
+        const tier1 = TIER1_LABELS.find((t) => t.id === label)
+        return (
+          <span key={label} className={cn('inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-medium text-white', tier1?.color ?? 'bg-slate-500')}>
+            {tier1?.label ?? label}
+          </span>
+        )
+      })}
+    </div>
+  )
+}
+
+// ---- Card detail drawer ----
+
+function TaskDetailDrawer({ taskId, onClose }: { taskId: string; onClose: () => void }) {
+  const [activeTab, setActiveTab] = useState<'comments' | 'runs' | 'events'>('comments')
+  const detailQuery = useQuery({
+    queryKey: ['swarm2', 'kanban-detail', taskId],
+    queryFn: () => fetchTaskDetail(taskId),
+    staleTime: 5_000,
+  })
+
+  const detail = detailQuery.data
+
+  return (
+    <div className="fixed inset-0 z-50 flex justify-end bg-black/30 backdrop-blur-sm" onClick={onClose}>
+      <div className="h-full w-full max-w-2xl overflow-y-auto border-l border-[var(--theme-border)] bg-[var(--theme-card)] p-5 shadow-2xl" onClick={(e) => e.stopPropagation()}>
+        <div className="mb-4 flex items-start justify-between">
+          <div>
+            <div className="text-[10px] font-semibold uppercase tracking-[0.16em] text-[var(--theme-muted)]">{taskId}</div>
+            <h3 className="mt-1 text-lg font-semibold text-[var(--theme-text)]">{detail?.task?.title ?? 'Loading…'}</h3>
+          </div>
+          <button type="button" onClick={onClose} className="rounded-lg border border-[var(--theme-border)] bg-[var(--theme-card2)] px-3 py-1.5 text-sm text-[var(--theme-muted)] hover:text-[var(--theme-text)]">Close</button>
+        </div>
+
+        {/* Spec / body */}
+        {detail?.task?.spec || detail?.task?.body ? (
+          <div className="mb-4 whitespace-pre-wrap rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg)] p-3 text-xs leading-relaxed text-[var(--theme-text)]">
+            {(detail.task as SwarmKanbanCard).spec ?? (detail.task as { body?: string }).body}
+          </div>
+        ) : null}
+
+        {/* Tab bar */}
+        <div className="mb-3 flex gap-1 border-b border-[var(--theme-border)]">
+          {(['comments', 'runs', 'events'] as const).map((tab) => (
+            <button key={tab} type="button" onClick={() => setActiveTab(tab)}
+              className={cn('rounded-t-lg px-3 py-1.5 text-xs font-semibold', activeTab === tab ? 'border-b-2 border-[var(--theme-accent)] text-[var(--theme-text)]' : 'text-[var(--theme-muted)] hover:text-[var(--theme-text)]')}>
+              {tab.charAt(0).toUpperCase() + tab.slice(1)}
+              {tab === 'comments' && detail?.comments ? <span className="ml-1 opacity-60">({detail.comments.length})</span> : null}
+              {tab === 'runs' && detail?.runs ? <span className="ml-1 opacity-60">({detail.runs.length})</span> : null}
+            </button>
+          ))}
+        </div>
+
+        {detailQuery.isPending ? (
+          <div className="py-8 text-center text-sm text-[var(--theme-muted)]">Loading task details…</div>
+        ) : detailQuery.isError ? (
+          <div className="rounded-xl border border-red-400/40 bg-red-500/10 p-3 text-sm text-red-700">Failed to load details</div>
+        ) : (
+          <>
+            {/* Comments tab */}
+            {activeTab === 'comments' && (
+              <div className="space-y-2">
+                {!detail?.comments?.length ? (
+                  <div className="py-4 text-center text-xs text-[var(--theme-muted)]">No comments</div>
+                ) : detail.comments.slice(0, 50).map((c: TaskDetailComment) => (
+                  <div key={c.id} className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg)] p-3">
+                    <div className="flex items-center justify-between text-[10px] text-[var(--theme-muted)]">
+                      <span className="font-semibold">{c.author}</span>
+                      <span>{new Date(c.created_at * 1000).toLocaleString()}</span>
+                    </div>
+                    <p className="mt-1 whitespace-pre-wrap text-xs leading-relaxed text-[var(--theme-text)]">{c.body}</p>
+                  </div>
+                ))}
+              </div>
+            )}
+
+            {/* Runs tab */}
+            {activeTab === 'runs' && (
+              <div className="space-y-2">
+                {!detail?.runs?.length ? (
+                  <div className="py-4 text-center text-xs text-[var(--theme-muted)]">No runs</div>
+                ) : detail.runs.map((r: TaskDetailRun) => {
+                  const outcomeBadge = r.outcome ? OUTCOME_BADGE[r.outcome] ?? null : null
+                  return (
+                    <div key={r.id} className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-bg)] p-3">
+                      <div className="flex items-center gap-2 text-[10px]">
+                        <span className="font-semibold text-[var(--theme-text)]">Run #{r.id}</span>
+                        <span className="text-[var(--theme-muted)]">{r.profile}</span>
+                        {r.worker_pid ? <span className="text-[var(--theme-muted)]">PID {r.worker_pid}</span> : null}
+                        {outcomeBadge ? <span className={cn('rounded-full border px-1.5 py-0.5 text-[9px] font-semibold', outcomeBadge.cls)}>{outcomeBadge.label}</span> : null}
+                        {r.status === 'running' ? <span className="rounded-full bg-emerald-500/15 px-1.5 py-0.5 text-[9px] font-semibold text-emerald-700">Running</span> : null}
+                      </div>
+                      <div className="mt-1 flex gap-3 text-[9px] text-[var(--theme-muted)]">
+                        {r.started_at ? <span>Started: {new Date(r.started_at * 1000).toLocaleString()}</span> : null}
+                        {r.ended_at ? <span>Ended: {new Date(r.ended_at * 1000).toLocaleString()}</span> : null}
+                      </div>
+                      {r.summary ? <p className="mt-2 text-[10px] leading-relaxed text-[var(--theme-text)]">{r.summary}</p> : null}
+                      {r.error ? <p className="mt-1 text-[10px] text-red-600">{r.error}</p> : null}
+                      {r.metadata ? (
+                        <details className="mt-2">
+                          <summary className="cursor-pointer text-[9px] font-semibold text-[var(--theme-muted)]">Metadata</summary>
+                          <pre className="mt-1 max-h-40 overflow-auto rounded-lg bg-[var(--theme-card2)] p-2 text-[9px] text-[var(--theme-text)]">{JSON.stringify(r.metadata, null, 2)}</pre>
+                        </details>
+                      ) : null}
+                    </div>
+                  )
+                })}
+              </div>
+            )}
+
+            {/* Events tab */}
+            {activeTab === 'events' && (
+              <div className="space-y-1">
+                {!detail?.events?.length ? (
+                  <div className="py-4 text-center text-xs text-[var(--theme-muted)]">No events</div>
+                ) : detail.events.slice(0, 50).map((e: TaskDetailEvent) => (
+                  <div key={e.id} className="flex items-start gap-2 rounded-lg px-2 py-1 text-[10px] hover:bg-[var(--theme-bg)]">
+                    <span className="mt-0.5 h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--theme-muted)]" />
+                    <div>
+                      <span className="font-semibold text-[var(--theme-text)]">{e.kind}</span>
+                      {e.run_id ? <span className="ml-1 text-[var(--theme-muted)]">run #{e.run_id}</span> : null}
+                      <span className="ml-2 text-[var(--theme-muted)]">{new Date(e.created_at * 1000).toLocaleString()}</span>
+                    </div>
+                  </div>
+                ))}
+              </div>
+            )}
+          </>
+        )}
+      </div>
+    </div>
+  )
+}
+
+// ---- Main board component ----
 
 export function Swarm2KanbanBoard({
   workers,
@@ -212,11 +520,10 @@ export function Swarm2KanbanBoard({
   const [linkLatestMission, setLinkLatestMission] = useState(Boolean(latestMission))
   const [backendToast, setBackendToast] = useState<KanbanBackendPresentation | null>(null)
   const lastToastedBackendKey = useRef<string | null>(null)
+  const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
+  const [filterLabel, setFilterLabel] = useState<string | null>(null)
+  const [showDoneCards, setShowDoneCards] = useState(false)
 
-  // Poll every 5s so cards added/moved on the Hermes Dashboard appear here
-  // without a manual refresh. The Hermes plugin also exposes a WebSocket
-  // (/api/plugins/kanban/events) for true live updates; wiring that in is
-  // the next step on the v2.3.0 kanban roadmap.
   const query = useQuery({
     queryKey: ['swarm2', 'kanban'],
     queryFn: fetchKanbanCards,
@@ -232,14 +539,12 @@ export function Swarm2KanbanBoard({
     const backendKey = `${backend.id}:${backend.detected ? 'detected' : 'fallback'}:${backend.path ?? ''}`
     if (lastToastedBackendKey.current === backendKey) return
     lastToastedBackendKey.current = backendKey
-
     const storageKey = 'swarm2-kanban-backend-toast'
     if (typeof window !== 'undefined') {
       const lastSessionToast = window.sessionStorage.getItem(storageKey)
       if (lastSessionToast === backendKey) return
       window.sessionStorage.setItem(storageKey, backendKey)
     }
-
     const nextToast = getKanbanBackendPresentation(backend)
     setBackendToast(nextToast)
     const timeout = window.setTimeout(() => setBackendToast(null), 4_500)
@@ -248,130 +553,144 @@ export function Swarm2KanbanBoard({
 
   const createMutation = useMutation({
     mutationFn: () => createKanbanCard({
-      title: draftTitle.trim(),
-      spec: draftSpec.trim(),
-      acceptanceCriteria: splitCriteria(draftCriteria),
-      assignedWorker: draftWorker || null,
-      reviewer: draftReviewer || null,
-      status: draftStatus,
-      missionId: linkLatestMission ? latestMission?.id ?? null : null,
+      title: draftTitle.trim(), spec: draftSpec.trim(), acceptanceCriteria: splitCriteria(draftCriteria),
+      assignedWorker: draftWorker || null, reviewer: draftReviewer || null, status: draftStatus, missionId: linkLatestMission ? latestMission?.id ?? null : null,
     }),
     onSuccess: async () => {
-      setDraftTitle('')
-      setDraftSpec('')
-      setDraftCriteria('')
-      setDraftWorker(selectedWorkerId ?? '')
-      setDraftReviewer('')
-      setDraftStatus('backlog')
-      setComposerOpen(false)
+      setDraftTitle(''); setDraftSpec(''); setDraftCriteria('')
+      setDraftWorker(selectedWorkerId ?? ''); setDraftReviewer(''); setDraftStatus('backlog'); setComposerOpen(false)
       await queryClient.invalidateQueries({ queryKey: ['swarm2', 'kanban'] })
     },
   })
 
   const updateMutation = useMutation({
     mutationFn: ({ id, updates }: { id: string; updates: Partial<SwarmKanbanCard> }) => updateKanbanCard(id, updates),
-    onSuccess: async () => {
-      await queryClient.invalidateQueries({ queryKey: ['swarm2', 'kanban'] })
-    },
+    onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: ['swarm2', 'kanban'] }) },
   })
+
+  // Apply label-based filtering and done-toggle
+  const allCards = useMemo(() => {
+    const cards = (query.data?.cards ?? []).map((card) => ({
+      ...card,
+      labels: inferLabelsFromCard(card),
+    }))
+    return cards
+  }, [query.data])
+
+  const filteredCards = useMemo(() => {
+    let cards = allCards
+    if (filterLabel) {
+      cards = cards.filter((c) => c.labels?.includes(filterLabel))
+    }
+    return cards
+  }, [allCards, filterLabel])
 
   const cardsByLane = useMemo(() => {
     const map = new Map<KanbanLane, Array<SwarmKanbanCard>>()
     for (const lane of LANES) map.set(lane.id, [])
-    for (const card of query.data?.cards ?? []) {
-      const bucket = map.get(card.status) ?? map.get('backlog')!
+    for (const card of filteredCards) {
+      if (card.status === 'done' && !showDoneCards) continue
+      const bucket = map.get(card.status as KanbanLane) ?? map.get('backlog')!
       bucket.push(card)
     }
     return map
-  }, [query.data])
+  }, [filteredCards, showDoneCards])
 
-  const total = query.data?.cards.length ?? 0
+  const total = filteredCards.length
   const reviewCount = cardsByLane.get('review')?.length ?? 0
   const blockedCount = cardsByLane.get('blocked')?.length ?? 0
+  const runningCount = cardsByLane.get('running')?.length ?? 0
+  const doneTotal = allCards.filter((c) => c.status === 'done').length
+
+  // Label distribution for filter bar
+  const labelCounts = useMemo(() => {
+    const counts = new Map<string, number>()
+    for (const card of allCards) {
+      for (const l of card.labels ?? []) {
+        counts.set(l, (counts.get(l) ?? 0) + 1)
+      }
+    }
+    return counts
+  }, [allCards])
 
   return (
     <section className={cn('rounded-3xl border border-[var(--theme-border)] bg-[var(--theme-card)] p-4 shadow-[0_24px_80px_var(--theme-shadow)]', className)}>
+      {/* Header */}
       <div className="mb-4 flex flex-wrap items-start justify-between gap-3">
         <div>
-          <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--theme-muted)]">Manual planning</div>
+          <div className="text-[11px] font-semibold uppercase tracking-[0.18em] text-[var(--theme-muted)]">Operational kanban</div>
           <h2 className="mt-1 text-lg font-semibold text-[var(--theme-text)]">Swarm Board</h2>
           <p className="mt-1 max-w-3xl text-xs leading-relaxed text-[var(--theme-muted-2)]">
-            Auto-detects the shared Kanban store by default; if it is unavailable, cards stay in a local fallback. Dispatch stays explicit through Router.
+            Live operational board with heartbeat monitoring, run history, and two-tier label filtering.
           </p>
         </div>
         <div className="flex flex-wrap items-center gap-2 text-xs text-[var(--theme-muted)]">
           <span className="rounded-full border border-[var(--theme-border)] bg-[var(--theme-bg)] px-2 py-1">{total} cards</span>
+          {runningCount > 0 ? <span className="rounded-full border border-emerald-400/40 bg-emerald-500/10 px-2 py-1 text-emerald-700">{runningCount} running</span> : null}
           {backendPresentation.dashboardUrl ? (
-            <a
-              href={backendPresentation.dashboardUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-full border px-2 py-1 font-medium transition-colors',
-                'border-emerald-400/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20',
-              )}
-              title={`${backendPresentation.title ?? ''}\nOpen in Hermes Dashboard ↗`}
-              aria-live="polite"
-            >
+            <a href={backendPresentation.dashboardUrl} target="_blank" rel="noopener noreferrer"
+              className={cn('inline-flex items-center gap-1.5 rounded-full border px-2 py-1 font-medium transition-colors', 'border-emerald-400/40 bg-emerald-500/10 text-emerald-700 hover:bg-emerald-500/20')}
+              title={`${backendPresentation.title ?? ''}\nOpen in Hermes Dashboard ↗`} aria-live="polite">
               <span className="h-1.5 w-1.5 rounded-full bg-emerald-500" />
               {backendPresentation.badgeLabel}
-              <span className="opacity-60" aria-hidden="true">
-                ↗
-              </span>
+              <span className="opacity-60" aria-hidden="true">↗</span>
             </a>
           ) : (
-            <span
-              className={cn(
-                'inline-flex items-center gap-1.5 rounded-full border px-2 py-1 font-medium',
-                backendPresentation.badgeTone === 'hermes-proxy'
-                  ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-700'
-                  : backendPresentation.badgeTone === 'claude'
-                    ? 'border-violet-400/40 bg-violet-500/10 text-violet-700'
-                    : backendPresentation.badgeTone === 'local'
-                      ? 'border-amber-400/40 bg-amber-500/10 text-amber-700'
-                      : 'border-[var(--theme-border)] bg-[var(--theme-bg)] text-[var(--theme-muted)]',
-              )}
-              title={backendPresentation.title}
-              aria-live="polite"
-            >
-              <span
-                className={cn(
-                  'h-1.5 w-1.5 rounded-full',
-                  backendPresentation.badgeTone === 'hermes-proxy'
-                    ? 'bg-emerald-500'
-                    : backendPresentation.badgeTone === 'claude'
-                      ? 'bg-violet-500'
-                      : backendPresentation.badgeTone === 'local'
-                        ? 'bg-amber-500'
-                        : 'bg-[var(--theme-muted)]',
-                )}
-              />
+            <span className={cn('inline-flex items-center gap-1.5 rounded-full border px-2 py-1 font-medium',
+              backendPresentation.badgeTone === 'hermes-proxy' ? 'border-emerald-400/40 bg-emerald-500/10 text-emerald-700'
+                : backendPresentation.badgeTone === 'claude' ? 'border-violet-400/40 bg-violet-500/10 text-violet-700'
+                  : backendPresentation.badgeTone === 'local' ? 'border-amber-400/40 bg-amber-500/10 text-amber-700'
+                    : 'border-[var(--theme-border)] bg-[var(--theme-bg)] text-[var(--theme-muted)]')}
+              title={backendPresentation.title} aria-live="polite">
+              <span className={cn('h-1.5 w-1.5 rounded-full',
+                backendPresentation.badgeTone === 'hermes-proxy' ? 'bg-emerald-500'
+                  : backendPresentation.badgeTone === 'claude' ? 'bg-violet-500'
+                    : backendPresentation.badgeTone === 'local' ? 'bg-amber-500' : 'bg-[var(--theme-muted)]')} />
               {backendPresentation.badgeLabel}
             </span>
           )}
           <span className="rounded-full border border-[var(--theme-border)] bg-[var(--theme-bg)] px-2 py-1">{reviewCount} review</span>
           <span className="rounded-full border border-[var(--theme-border)] bg-[var(--theme-bg)] px-2 py-1">{blockedCount} blocked</span>
-          <button
-            type="button"
-            onClick={() => {
-              setDraftWorker(selectedWorkerId ?? '')
-              setLinkLatestMission(Boolean(latestMission))
-              setComposerOpen((open) => !open)
-            }}
-            className="rounded-full bg-[var(--theme-accent)] px-3 py-1.5 font-semibold text-primary-950 hover:bg-[var(--theme-accent-strong)]"
-          >
+          <button type="button" onClick={() => { setDraftWorker(selectedWorkerId ?? ''); setLinkLatestMission(Boolean(latestMission)); setComposerOpen((open) => !open) }}
+            className="rounded-full bg-[var(--theme-accent)] px-3 py-1.5 font-semibold text-primary-950 hover:bg-[var(--theme-accent-strong)]">
             New card
           </button>
         </div>
       </div>
 
+      {/* Filter bar — Tier 1 labels */}
+      <div className="mb-4 flex flex-wrap items-center gap-2">
+        <button type="button" onClick={() => setFilterLabel(null)}
+          className={cn('rounded-full border px-2.5 py-1 text-[10px] font-semibold transition-colors',
+            filterLabel === null ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]' : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-card2)]')}>
+          All
+        </button>
+        {TIER1_LABELS.map((tier) => {
+          const count = labelCounts.get(tier.id) ?? 0
+          return (
+            <button key={tier.id} type="button" onClick={() => setFilterLabel(filterLabel === tier.id ? null : tier.id)}
+              className={cn('inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold transition-colors',
+                filterLabel === tier.id ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]' : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-card2)]')}>
+              <span className={cn('h-2 w-2 rounded-full', tier.color)} />
+              {tier.label}
+              {count > 0 ? <span className="opacity-50">{count}</span> : null}
+            </button>
+          )
+        })}
+        <div className="ml-auto flex items-center gap-2">
+          <label className="flex items-center gap-1.5 text-[10px] text-[var(--theme-muted)]">
+            <input type="checkbox" checked={showDoneCards} onChange={(e) => setShowDoneCards(e.target.checked)} className="rounded" />
+            Show done ({doneTotal})
+          </label>
+        </div>
+      </div>
+
+      {/* Backend toast */}
       {backendToast ? (
         <div className="fixed right-4 top-4 z-50 max-w-sm rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-card)] px-4 py-3 text-sm text-[var(--theme-text)] shadow-[0_18px_60px_var(--theme-shadow)]" role="status" aria-live="polite">
           <div className="flex items-start gap-3">
-            <span className={cn(
-              'mt-1 h-2 w-2 shrink-0 rounded-full',
-              backendToast.badgeTone === 'claude' ? 'bg-violet-500' : backendToast.badgeTone === 'local' ? 'bg-amber-500' : 'bg-[var(--theme-muted)]',
-            )} />
+            <span className={cn('mt-1 h-2 w-2 shrink-0 rounded-full',
+              backendToast.badgeTone === 'claude' ? 'bg-violet-500' : backendToast.badgeTone === 'local' ? 'bg-amber-500' : 'bg-[var(--theme-muted)]')} />
             <div>
               <div className="font-semibold">{backendToast.toastTitle}</div>
               <div className="mt-1 text-xs leading-relaxed text-[var(--theme-muted-2)]">{backendToast.toastBody}</div>
@@ -381,6 +700,7 @@ export function Swarm2KanbanBoard({
         </div>
       ) : null}
 
+      {/* Composer modal */}
       {composerOpen ? (
         <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/35 px-4 py-6 backdrop-blur-sm">
           <div className="max-h-[90vh] w-full max-w-2xl overflow-y-auto rounded-3xl border border-[var(--theme-border2)] bg-[var(--theme-card)] p-5 shadow-[0_30px_100px_var(--theme-shadow)]">
@@ -439,6 +759,7 @@ export function Swarm2KanbanBoard({
         </div>
       ) : null}
 
+      {/* Error / loading */}
       {query.isError ? (
         <div className="rounded-2xl border border-red-400/40 bg-red-500/10 px-4 py-3 text-sm text-red-700">Kanban failed to load: {query.error.message}</div>
       ) : query.isPending ? (
@@ -447,8 +768,10 @@ export function Swarm2KanbanBoard({
         </div>
       ) : null}
 
+      {/* Lane columns */}
       <div className="grid grid-cols-1 gap-3 xl:grid-cols-3 2xl:grid-cols-6">
         {LANES.map((lane) => {
+          if (lane.id === 'done' && !showDoneCards) return null
           const laneCards = cardsByLane.get(lane.id) ?? []
           return (
             <div key={lane.id} className="min-h-64 rounded-2xl border border-[var(--theme-border)] bg-[var(--theme-bg)] p-2">
@@ -467,29 +790,73 @@ export function Swarm2KanbanBoard({
                 ) : laneCards.length === 0 ? (
                   <div className="rounded-xl border border-dashed border-[var(--theme-border)] p-3 text-xs text-[var(--theme-muted)]">Empty</div>
                 ) : laneCards.map((card) => (
-                  <article key={card.id} className="rounded-xl border border-[var(--theme-border)] bg-[var(--theme-card)] p-3 text-left shadow-sm">
+                  <article key={card.id} className="cursor-pointer rounded-xl border border-[var(--theme-border)] bg-[var(--theme-card)] p-3 text-left shadow-sm transition-shadow hover:shadow-md" onClick={() => setSelectedTaskId(card.id)}>
                     <div className="text-sm font-semibold leading-snug text-[var(--theme-text)]">{card.title}</div>
-                    {card.spec ? <p className="mt-2 line-clamp-3 text-xs leading-relaxed text-[var(--theme-muted-2)]">{card.spec}</p> : null}
+
+                    {/* Inline labels */}
+                    <LabelPills labels={card.labels ?? []} />
+
+                    {/* Status-specific enrichment */}
+                    {card.status === 'running' ? <RunningCardMeta card={card} /> : null}
+                    {card.status === 'blocked' ? <BlockedCardMeta card={card} /> : null}
+                    {card.status === 'done' ? <DoneCardMeta card={card} /> : null}
+
+                    {/* Spec (for non-enriched states) */}
+                    {card.status !== 'running' && card.status !== 'blocked' && card.status !== 'done' && card.spec ? (
+                      <p className="mt-2 line-clamp-3 text-xs leading-relaxed text-[var(--theme-muted-2)]">{card.spec}</p>
+                    ) : null}
+
+                    {/* Acceptance criteria */}
                     {card.acceptanceCriteria.length ? (
                       <ul className="mt-2 space-y-1 text-[11px] text-[var(--theme-muted)]">
                         {card.acceptanceCriteria.slice(0, 3).map((item, index) => <li key={`${card.id}-ac-${index}`}>✓ {item}</li>)}
                         {card.acceptanceCriteria.length > 3 ? <li>+{card.acceptanceCriteria.length - 3} more</li> : null}
                       </ul>
                     ) : null}
-                    <div className="mt-3 space-y-1 text-[10px] text-[var(--theme-muted)]">
-                      <div>Owner: <span className="font-semibold text-[var(--theme-text)]">{workerLabel(workers, card.assignedWorker)}</span></div>
-                      <div>Reviewer: <span className="font-semibold text-[var(--theme-text)]">{workerLabel(workers, card.reviewer)}</span></div>
-                      {card.missionId ? <div className="truncate" title={card.missionId}>Mission: {card.missionId}</div> : null}
-                      {card.reportPath ? <div className="truncate" title={card.reportPath}>Report: {card.reportPath}</div> : null}
+
+                    {/* Card footer: metadata */}
+                    <div className="mt-3 flex items-center justify-between text-[10px] text-[var(--theme-muted)]">
+                      <div className="space-y-0.5">
+                        <div>Owner: <span className="font-semibold text-[var(--theme-text)]">{workerLabel(workers, card.assignedWorker)}</span></div>
+                        {card.commentCount ? <div>{card.commentCount} comment{card.commentCount > 1 ? 's' : ''}</div> : null}
+                      </div>
+                      <div className="text-right text-[9px]">
+                        {card.id}
+                      </div>
                     </div>
+
+                    {/* Action buttons */}
                     <div className="mt-3 flex flex-wrap gap-1.5">
                       {card.assignedWorker ? (
-                        <button type="button" onClick={() => onSelectWorker?.(card.assignedWorker!)} className="rounded-full border border-[var(--theme-border)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-muted)] hover:bg-[var(--theme-card2)] hover:text-[var(--theme-text)]">Open worker</button>
+                        <button type="button" onClick={(e) => { e.stopPropagation(); onSelectWorker?.(card.assignedWorker!) }}
+                          className="rounded-full border border-[var(--theme-border)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-muted)] hover:bg-[var(--theme-card2)] hover:text-[var(--theme-text)]">
+                          Open worker
+                        </button>
                       ) : null}
-                      {card.status !== 'running' ? <button type="button" onClick={() => updateMutation.mutate({ id: card.id, updates: { status: 'running' } })} className="rounded-full border border-[var(--theme-border)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-muted)] hover:bg-[var(--theme-card2)] hover:text-[var(--theme-text)]">Run</button> : null}
-                      {card.status !== 'review' ? <button type="button" onClick={() => updateMutation.mutate({ id: card.id, updates: { status: 'review' } })} className="rounded-full border border-[var(--theme-border)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-muted)] hover:bg-[var(--theme-card2)] hover:text-[var(--theme-text)]">Review</button> : null}
-                      {card.status !== 'done' ? <button type="button" onClick={() => updateMutation.mutate({ id: card.id, updates: { status: 'done' } })} className="rounded-full border border-[var(--theme-border)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-muted)] hover:bg-[var(--theme-card2)] hover:text-[var(--theme-text)]">Done</button> : null}
-                      {onOpenRouter ? <button type="button" onClick={onOpenRouter} className="rounded-full border border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-accent-strong)]">Router</button> : null}
+                      {card.status !== 'running' ? (
+                        <button type="button" onClick={(e) => { e.stopPropagation(); updateMutation.mutate({ id: card.id, updates: { status: 'running' } }) }}
+                          className="rounded-full border border-[var(--theme-border)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-muted)] hover:bg-[var(--theme-card2)] hover:text-[var(--theme-text)]">
+                          Run
+                        </button>
+                      ) : null}
+                      {card.status !== 'review' ? (
+                        <button type="button" onClick={(e) => { e.stopPropagation(); updateMutation.mutate({ id: card.id, updates: { status: 'review' } }) }}
+                          className="rounded-full border border-[var(--theme-border)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-muted)] hover:bg-[var(--theme-card2)] hover:text-[var(--theme-text)]">
+                          Review
+                        </button>
+                      ) : null}
+                      {card.status !== 'done' ? (
+                        <button type="button" onClick={(e) => { e.stopPropagation(); updateMutation.mutate({ id: card.id, updates: { status: 'done' } }) }}
+                          className="rounded-full border border-[var(--theme-border)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-muted)] hover:bg-[var(--theme-card2)] hover:text-[var(--theme-text)]">
+                          Done
+                        </button>
+                      ) : null}
+                      {onOpenRouter ? (
+                        <button type="button" onClick={(e) => { e.stopPropagation(); onOpenRouter() }}
+                          className="rounded-full border border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] px-2 py-1 text-[10px] font-semibold text-[var(--theme-accent-strong)]">
+                          Router
+                        </button>
+                      ) : null}
                     </div>
                   </article>
                 ))}
@@ -498,6 +865,11 @@ export function Swarm2KanbanBoard({
           )
         })}
       </div>
+
+      {/* Detail drawer */}
+      {selectedTaskId ? (
+        <TaskDetailDrawer taskId={selectedTaskId} onClose={() => setSelectedTaskId(null)} />
+      ) : null}
     </section>
   )
 }

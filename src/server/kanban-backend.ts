@@ -118,6 +118,35 @@ function dashboardTaskToCard(task: DashboardKanbanTask): SwarmKanbanCard {
     createdBy: task.created_by ?? 'hermes-kanban',
     createdAt,
     updatedAt,
+    // Operational enrichment
+    lastHeartbeatAt: task.last_heartbeat_at ?? null,
+    workerPid: task.worker_pid ?? null,
+    maxRuntimeSeconds: task.max_runtime_seconds ?? null,
+    consecutiveFailures: task.consecutive_failures ?? null,
+    lastFailureError: task.last_failure_error ?? null,
+    latestSummary: task.latest_summary ?? null,
+    commentCount: task.comment_count ?? null,
+    linkCounts: task.link_counts
+      ? { parents: task.link_counts.parents ?? 0, children: task.link_counts.children ?? 0 }
+      : null,
+    age: task.age
+      ? {
+          createdAgeSeconds: task.age.created_age_seconds ?? null,
+          startedAgeSeconds: task.age.started_age_seconds ?? null,
+          timeToCompleteSeconds: task.age.time_to_complete_seconds ?? null,
+        }
+      : null,
+    diagnostics: task.diagnostics
+      ? task.diagnostics.map((d) => ({
+          kind: d.kind,
+          severity: d.severity,
+          title: d.title,
+          detail: d.detail ?? null,
+          count: d.count ?? null,
+        }))
+      : null,
+    warningCount: task.warnings?.count ?? null,
+    highestSeverity: task.warnings?.highest_severity ?? null,
   }
 }
 
@@ -134,6 +163,14 @@ type ClaudeTaskRow = {
   latest_run_summary?: string | null
   latest_run_outcome?: string | null
   latest_run_status?: string | null
+  // Operational enrichment
+  last_heartbeat_at?: number | null
+  worker_pid?: number | null
+  max_runtime_seconds?: number | null
+  consecutive_failures?: number | null
+  started_at?: number | string | null
+  completed_at?: number | string | null
+  comment_count?: number | null
 }
 
 type ClaudeDetection = {
@@ -231,7 +268,14 @@ function claudeTaskProjection(): string {
     "coalesce((select json_group_array(child_id) from task_links where parent_id = tasks.id), '[]') as children_json,",
     '(select summary from task_runs where task_id = tasks.id order by started_at desc, id desc limit 1) as latest_run_summary,',
     '(select outcome from task_runs where task_id = tasks.id order by started_at desc, id desc limit 1) as latest_run_outcome,',
-    '(select status from task_runs where task_id = tasks.id order by started_at desc, id desc limit 1) as latest_run_status',
+    '(select status from task_runs where task_id = tasks.id order by started_at desc, id desc limit 1) as latest_run_status,',
+    'tasks.last_heartbeat_at,',
+    'tasks.worker_pid,',
+    'tasks.max_runtime_seconds,',
+    'tasks.consecutive_failures,',
+    'tasks.started_at,',
+    'tasks.completed_at,',
+    '(select count(*) from task_comments where task_id = tasks.id) as comment_count',
   ].join(' ')
 }
 
@@ -372,6 +416,9 @@ function claudeTaskToCard(task: ClaudeTaskRow): SwarmKanbanCard {
         status: task.latest_run_status ?? undefined,
       }
     : undefined
+  const startedAtTs = task.started_at ? normalizeTimestamp(task.started_at) : null
+  const completedAtTs = task.completed_at ? normalizeTimestamp(task.completed_at) : null
+  const nowMs = Date.now()
   return {
     id: task.id,
     title: task.title,
@@ -389,6 +436,19 @@ function claudeTaskToCard(task: ClaudeTaskRow): SwarmKanbanCard {
     children: parseJsonStringArray(task.children_json),
     latestRun,
     source: 'native-kanban',
+    // Operational enrichment
+    lastHeartbeatAt: task.last_heartbeat_at ?? null,
+    workerPid: task.worker_pid ?? null,
+    maxRuntimeSeconds: task.max_runtime_seconds ?? null,
+    consecutiveFailures: task.consecutive_failures ?? null,
+    latestSummary: task.latest_run_summary ?? null,
+    commentCount: task.comment_count ?? null,
+    age: {
+      createdAgeSeconds: createdAt ? Math.round((nowMs - createdAt) / 1000) : null,
+      startedAgeSeconds: startedAtTs ? Math.round((nowMs - startedAtTs) / 1000) : null,
+      timeToCompleteSeconds:
+        startedAtTs && completedAtTs ? Math.round((completedAtTs - startedAtTs) / 1000) : null,
+    },
   }
 }
 
@@ -626,4 +686,84 @@ export async function updateKanbanCard(
   updates: UpdateSwarmKanbanCardInput,
 ): Promise<SwarmKanbanCard | null> {
   return Promise.resolve(resolveKanbanBackend().update(cardId, updates))
+}
+
+// ---- Task detail (comments, runs, events) ----
+
+import {
+  fetchDashboardKanbanTaskDetail,
+  type DashboardKanbanTaskDetail,
+  type DashboardKanbanComment,
+  type DashboardKanbanRun,
+  type DashboardKanbanEvent,
+} from './kanban-dashboard-proxy'
+
+export type { DashboardKanbanComment, DashboardKanbanRun, DashboardKanbanEvent, DashboardKanbanTaskDetail }
+
+export async function getKanbanTaskDetail(taskId: string): Promise<DashboardKanbanTaskDetail | null> {
+  // Try dashboard proxy first (HTTP — works remote)
+  const caps = getCapabilities()
+  if (caps.kanban) {
+    return fetchDashboardKanbanTaskDetail(taskId)
+  }
+  // Fallback: direct SQLite
+  const detection = detectClaudeKanban()
+  if (!detection.available) return null
+  const taskRow = readClaudeTask(taskId)
+  if (!taskRow) return null
+  const task = claudeTaskToCard(taskRow)
+  // Fetch comments
+  let comments: DashboardKanbanComment[] = []
+  try {
+    const rawComments = runSqlite(
+      detection.dbPath,
+      `select id, task_id, author, body, created_at from task_comments where task_id = ${sqliteQuote(taskId)} order by created_at desc limit 100;`,
+    )
+    comments = rawComments ? (JSON.parse(rawComments) as DashboardKanbanComment[]) : []
+  } catch { /* table may not exist */ }
+  // Fetch runs
+  let runs: DashboardKanbanRun[] = []
+  try {
+    const rawRuns = runSqlite(
+      detection.dbPath,
+      `select id, task_id, profile, step_key, status, worker_pid, max_runtime_seconds, last_heartbeat_at, started_at, ended_at, outcome, summary, metadata, error from task_runs where task_id = ${sqliteQuote(taskId)} order by started_at desc limit 50;`,
+    )
+    const parsed = rawRuns ? (JSON.parse(rawRuns) as Array<Record<string, unknown>>) : []
+    runs = parsed.map((r) => ({
+      ...r,
+      metadata: typeof r.metadata === 'string' ? JSON.parse(r.metadata as string) : r.metadata ?? null,
+    })) as DashboardKanbanRun[]
+  } catch { /* table may not exist */ }
+  // Fetch events
+  let events: DashboardKanbanEvent[] = []
+  try {
+    const rawEvents = runSqlite(
+      detection.dbPath,
+      `select id, task_id, kind, payload, created_at, run_id from task_events where task_id = ${sqliteQuote(taskId)} order by created_at desc limit 100;`,
+    )
+    const parsed = rawEvents ? (JSON.parse(rawEvents) as Array<Record<string, unknown>>) : []
+    events = parsed.map((e) => ({
+      ...e,
+      payload: typeof e.payload === 'string' ? JSON.parse(e.payload as string) : e.payload ?? null,
+    })) as DashboardKanbanEvent[]
+  } catch { /* table may not exist */ }
+  // Build a DashboardKanbanTask from the card for the response shape
+  const dashTask = {
+    id: task.id,
+    title: task.title,
+    body: task.spec,
+    assignee: task.assignedWorker,
+    status: taskRow.status ?? 'todo',
+    created_by: task.createdBy,
+    created_at: taskRow.created_at ? Number(taskRow.created_at) : null,
+    started_at: taskRow.started_at ? Number(taskRow.started_at) : null,
+    completed_at: taskRow.completed_at ? Number(taskRow.completed_at) : null,
+    last_heartbeat_at: taskRow.last_heartbeat_at,
+    worker_pid: taskRow.worker_pid,
+    max_runtime_seconds: taskRow.max_runtime_seconds,
+    consecutive_failures: taskRow.consecutive_failures,
+    comment_count: comments.length,
+    latest_summary: taskRow.latest_run_summary,
+  }
+  return { task: dashTask, comments, runs, events }
 }
