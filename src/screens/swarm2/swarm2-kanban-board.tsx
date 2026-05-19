@@ -119,6 +119,12 @@ type KanbanBackendPresentation = {
 
 // ---- Two-Tier Labels ----
 
+type TaskLabel = {
+  tier1: string   // TIER1_LABELS id, e.g. 'zamforge'
+  tier2?: string  // sub-scope, e.g. 'NL'
+  color: string   // Tailwind bg-* class
+}
+
 const TIER1_LABELS = [
   { id: 'smg', label: 'SMG', color: 'bg-blue-500' },
   { id: 'zamforge', label: 'Zamforge', color: 'bg-purple-500' },
@@ -128,27 +134,39 @@ const TIER1_LABELS = [
   { id: 'ideas', label: 'Ideas', color: 'bg-amber-500' },
 ] as const
 
-const TIER2_MAP: Record<string, string[]> = {
-  smg: ['investments', 'operations', 'governance'],
-  zamforge: ['scanner', 'enrichment', 'data-ops'],
-  hermes: ['workspace', 'agent', 'skills', 'kanban', 'gateway'],
-  'eos-amsterdam': ['wax', 'telos', 'libre', 'fio', 'eos', 'xpr'],
-  poliestetica: ['marketing', 'operations'],
-  ideas: ['research', 'prototype'],
+// Parse one raw label string. Accepts both the tag convention ("label:Zamforge/NL")
+// and bare tier1 IDs ("zamforge") for backward compatibility.
+function parseTagLabel(raw: string): TaskLabel | null {
+  const stripped = raw.startsWith('label:') ? raw.slice(6) : raw
+  const slashIdx = stripped.indexOf('/')
+  const tier1Raw = (slashIdx >= 0 ? stripped.slice(0, slashIdx) : stripped).trim()
+  const tier2Raw = slashIdx >= 0 ? stripped.slice(slashIdx + 1).trim() : undefined
+  const tier1Id = tier1Raw.toLowerCase().replace(/\s+/g, '-')
+  const def = TIER1_LABELS.find((t) => t.id === tier1Id || t.label.toLowerCase() === tier1Raw.toLowerCase())
+  if (!def) return null
+  return { tier1: def.id, tier2: tier2Raw || undefined, color: def.color }
 }
 
-function inferLabelsFromCard(card: SwarmKanbanCard): string[] {
-  const labels: string[] = []
-  if (card.labels && card.labels.length > 0) return card.labels
+// Resolve structured labels for a card.
+// Priority: explicit label:* tags → bare tier1 IDs in labels[] → text inference fallback.
+function resolveLabels(card: SwarmKanbanCard): TaskLabel[] {
+  const rawLabels = card.labels ?? []
+  // Explicit label:* tags take priority
+  const tagLabels = rawLabels.filter((l) => l.startsWith('label:')).map(parseTagLabel).filter((l): l is TaskLabel => l !== null)
+  if (tagLabels.length > 0) return tagLabels
+  // Bare tier1 IDs (stored by prior inference round-trips)
+  const bareLabels = rawLabels.map(parseTagLabel).filter((l): l is TaskLabel => l !== null)
+  if (bareLabels.length > 0) return bareLabels
+  // Fall back to text inference (tier1 only)
   const text = `${card.title} ${card.spec} ${card.assignedWorker ?? ''}`.toLowerCase()
-  // Tier 1 inference
-  if (text.includes('smg') || text.includes('investment')) labels.push('smg')
-  if (text.includes('zamforge') || text.includes('scanner') || text.includes('enrichment')) labels.push('zamforge')
-  if (text.includes('hermes') || text.includes('workspace') || text.includes('kanban') || text.includes('gateway') || text.includes('skill')) labels.push('hermes')
-  if (text.includes('eos amsterdam') || text.includes('wax') || text.includes('telos') || text.includes('libre') || text.includes('fio')) labels.push('eos-amsterdam')
-  if (text.includes('poliestetica') || text.includes('tatiane')) labels.push('poliestetica')
-  if (text.includes('idea') || text.includes('prototype') || text.includes('spike')) labels.push('ideas')
-  return labels
+  const result: TaskLabel[] = []
+  if (text.includes('smg') || text.includes('investment')) result.push({ tier1: 'smg', color: 'bg-blue-500' })
+  if (text.includes('zamforge') || text.includes('scanner') || text.includes('enrichment')) result.push({ tier1: 'zamforge', color: 'bg-purple-500' })
+  if (text.includes('hermes') || text.includes('workspace') || text.includes('kanban') || text.includes('gateway') || text.includes('skill')) result.push({ tier1: 'hermes', color: 'bg-emerald-500' })
+  if (text.includes('eos amsterdam') || text.includes('wax') || text.includes('telos') || text.includes('libre') || text.includes('fio')) result.push({ tier1: 'eos-amsterdam', color: 'bg-orange-500' })
+  if (text.includes('poliestetica') || text.includes('tatiane')) result.push({ tier1: 'poliestetica', color: 'bg-pink-500' })
+  if (text.includes('idea') || text.includes('prototype') || text.includes('spike')) result.push({ tier1: 'ideas', color: 'bg-amber-500' })
+  return result
 }
 
 // ---- Utility helpers ----
@@ -370,15 +388,16 @@ function DoneCardMeta({ card }: { card: SwarmKanbanCard }) {
 
 // ---- Label pills ----
 
-function LabelPills({ labels }: { labels: string[] }) {
+function LabelPills({ labels }: { labels: TaskLabel[] }) {
   if (!labels.length) return null
   return (
     <div className="mt-2 flex flex-wrap gap-1">
-      {labels.map((label) => {
-        const tier1 = TIER1_LABELS.find((t) => t.id === label)
+      {labels.map((label, i) => {
+        const def = TIER1_LABELS.find((t) => t.id === label.tier1)
         return (
-          <span key={label} className={cn('inline-flex items-center gap-1 rounded-full px-1.5 py-0.5 text-[9px] font-medium text-white', tier1?.color ?? 'bg-slate-500')}>
-            {tier1?.label ?? label}
+          <span key={i} className={cn('inline-flex items-center rounded-full px-1.5 py-0.5 text-[9px] font-medium text-white', label.color)}>
+            {def?.label ?? label.tier1}
+            {label.tier2 ? <span className="ml-0.5 opacity-75">/ {label.tier2}</span> : null}
           </span>
         )
       })}
@@ -531,7 +550,8 @@ export function Swarm2KanbanBoard({
   const [backendToast, setBackendToast] = useState<KanbanBackendPresentation | null>(null)
   const lastToastedBackendKey = useRef<string | null>(null)
   const [selectedTaskId, setSelectedTaskId] = useState<string | null>(null)
-  const [filterLabel, setFilterLabel] = useState<string | null>(null)
+  const [filterTier1, setFilterTier1] = useState<string | null>(null)
+  const [filterTier2, setFilterTier2] = useState<string | null>(null)
   const [showDoneCards, setShowDoneCards] = useState(false)
 
   const query = useQuery({
@@ -578,22 +598,15 @@ export function Swarm2KanbanBoard({
     onSuccess: async () => { await queryClient.invalidateQueries({ queryKey: ['swarm2', 'kanban'] }) },
   })
 
-  // Apply label-based filtering and done-toggle
-  const allCards = useMemo(() => {
-    const cards = (query.data?.cards ?? []).map((card) => ({
-      ...card,
-      labels: inferLabelsFromCard(card),
-    }))
-    return cards
-  }, [query.data])
+  const allCards = useMemo(() => query.data?.cards ?? [], [query.data])
 
   const filteredCards = useMemo(() => {
-    let cards = allCards
-    if (filterLabel) {
-      cards = cards.filter((c) => c.labels?.includes(filterLabel))
-    }
-    return cards
-  }, [allCards, filterLabel])
+    if (!filterTier1) return allCards
+    return allCards.filter((c) => {
+      const labels = resolveLabels(c)
+      return labels.some((l) => l.tier1 === filterTier1 && (!filterTier2 || l.tier2 === filterTier2))
+    })
+  }, [allCards, filterTier1, filterTier2])
 
   const cardsByLane = useMemo(() => {
     const map = new Map<KanbanLane, Array<SwarmKanbanCard>>()
@@ -612,16 +625,31 @@ export function Swarm2KanbanBoard({
   const runningCount = cardsByLane.get('running')?.length ?? 0
   const doneTotal = allCards.filter((c) => c.status === 'done').length
 
-  // Label distribution for filter bar
+  // Label distribution for filter bar (count unique tier1 per card)
   const labelCounts = useMemo(() => {
     const counts = new Map<string, number>()
     for (const card of allCards) {
-      for (const l of card.labels ?? []) {
-        counts.set(l, (counts.get(l) ?? 0) + 1)
+      const seen = new Set<string>()
+      for (const l of resolveLabels(card)) {
+        if (!seen.has(l.tier1)) { seen.add(l.tier1); counts.set(l.tier1, (counts.get(l.tier1) ?? 0) + 1) }
       }
     }
     return counts
   }, [allCards])
+
+  // Tier2 sub-scope counts for when a Tier1 is selected
+  const tier2Counts = useMemo(() => {
+    if (!filterTier1) return new Map<string, number>()
+    const counts = new Map<string, number>()
+    for (const card of allCards) {
+      for (const l of resolveLabels(card)) {
+        if (l.tier1 === filterTier1 && l.tier2) {
+          counts.set(l.tier2, (counts.get(l.tier2) ?? 0) + 1)
+        }
+      }
+    }
+    return counts
+  }, [allCards, filterTier1])
 
   return (
     <section className={cn('rounded-3xl border border-[var(--theme-border)] bg-[var(--theme-card)] p-4 shadow-[0_24px_80px_var(--theme-shadow)]', className)}>
@@ -668,31 +696,46 @@ export function Swarm2KanbanBoard({
         </div>
       </div>
 
-      {/* Filter bar — Tier 1 labels */}
-      <div className="mb-4 flex flex-wrap items-center gap-2">
-        <button type="button" onClick={() => setFilterLabel(null)}
-          className={cn('rounded-full border px-2.5 py-1 text-[10px] font-semibold transition-colors',
-            filterLabel === null ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]' : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-card2)]')}>
-          All
-        </button>
-        {TIER1_LABELS.map((tier) => {
-          const count = labelCounts.get(tier.id) ?? 0
-          return (
-            <button key={tier.id} type="button" onClick={() => setFilterLabel(filterLabel === tier.id ? null : tier.id)}
-              className={cn('inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold transition-colors',
-                filterLabel === tier.id ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]' : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-card2)]')}>
-              <span className={cn('h-2 w-2 rounded-full', tier.color)} />
-              {tier.label}
-              {count > 0 ? <span className="opacity-50">{count}</span> : null}
-            </button>
-          )
-        })}
-        <div className="ml-auto flex items-center gap-2">
-          <label className="flex items-center gap-1.5 text-[10px] text-[var(--theme-muted)]">
-            <input type="checkbox" checked={showDoneCards} onChange={(e) => setShowDoneCards(e.target.checked)} className="rounded" />
-            Show done ({doneTotal})
-          </label>
+      {/* Filter bar — Tier 1 + Tier 2 labels */}
+      <div className="mb-4 space-y-1.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <button type="button" onClick={() => { setFilterTier1(null); setFilterTier2(null) }}
+            className={cn('rounded-full border px-2.5 py-1 text-[10px] font-semibold transition-colors',
+              filterTier1 === null ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]' : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-card2)]')}>
+            All
+          </button>
+          {TIER1_LABELS.map((tier) => {
+            const count = labelCounts.get(tier.id) ?? 0
+            return (
+              <button key={tier.id} type="button" onClick={() => { setFilterTier1(filterTier1 === tier.id ? null : tier.id); setFilterTier2(null) }}
+                className={cn('inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[10px] font-semibold transition-colors',
+                  filterTier1 === tier.id ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]' : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-card2)]')}>
+                <span className={cn('h-2 w-2 rounded-full', tier.color)} />
+                {tier.label}
+                {count > 0 ? <span className="opacity-50">{count}</span> : null}
+              </button>
+            )
+          })}
+          <div className="ml-auto flex items-center gap-2">
+            <label className="flex items-center gap-1.5 text-[10px] text-[var(--theme-muted)]">
+              <input type="checkbox" checked={showDoneCards} onChange={(e) => setShowDoneCards(e.target.checked)} className="rounded" />
+              Show done ({doneTotal})
+            </label>
+          </div>
         </div>
+        {/* Tier 2 drill-down — shown only when a Tier 1 is active and has sub-scopes */}
+        {filterTier1 && tier2Counts.size > 0 ? (
+          <div className="flex flex-wrap items-center gap-1.5 pl-1">
+            <span className="text-[9px] text-[var(--theme-muted)]">Scope:</span>
+            {[...tier2Counts.entries()].map(([t2, count]) => (
+              <button key={t2} type="button" onClick={() => setFilterTier2(filterTier2 === t2 ? null : t2)}
+                className={cn('rounded-full border px-2 py-0.5 text-[9px] font-semibold transition-colors',
+                  filterTier2 === t2 ? 'border-[var(--theme-accent)] bg-[var(--theme-accent-soft)] text-[var(--theme-accent-strong)]' : 'border-[var(--theme-border)] text-[var(--theme-muted)] hover:bg-[var(--theme-card2)]')}>
+                {t2} <span className="opacity-50">{count}</span>
+              </button>
+            ))}
+          </div>
+        ) : null}
       </div>
 
       {/* Backend toast */}
@@ -804,7 +847,7 @@ export function Swarm2KanbanBoard({
                     <div className="text-sm font-semibold leading-snug text-[var(--theme-text)]">{card.title}</div>
 
                     {/* Inline labels */}
-                    <LabelPills labels={card.labels ?? []} />
+                    <LabelPills labels={resolveLabels(card)} />
 
                     {/* Status-specific enrichment */}
                     {card.status === 'running' ? <RunningCardMeta card={card} /> : null}
