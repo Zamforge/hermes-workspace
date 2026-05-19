@@ -180,9 +180,19 @@ export function getKanbanBackendPresentation(backend: KanbanBackendMeta | null |
 function formatDuration(seconds: number | null | undefined): string {
   if (!seconds || seconds < 0) return '—'
   if (seconds < 60) return `${Math.round(seconds)}s`
-  if (seconds < 3600) return `${Math.round(seconds / 60)}m`
-  if (seconds < 86400) return `${Math.round(seconds / 3600 * 10) / 10}h`
-  return `${Math.round(seconds / 86400 * 10) / 10}d`
+  if (seconds < 3600) {
+    const m = Math.floor(seconds / 60)
+    const s = Math.round(seconds % 60)
+    return s > 0 ? `${m}m ${s}s` : `${m}m`
+  }
+  if (seconds < 86400) {
+    const h = Math.floor(seconds / 3600)
+    const m = Math.round((seconds % 3600) / 60)
+    return m > 0 ? `${h}h ${m}m` : `${h}h`
+  }
+  const d = Math.floor(seconds / 86400)
+  const h = Math.round((seconds % 86400) / 3600)
+  return h > 0 ? `${d}d ${h}h` : `${d}d`
 }
 
 function formatAge(ms: number): string {
@@ -305,8 +315,8 @@ function RunningCardMeta({ card }: { card: SwarmKanbanCard }) {
     <div className="mt-2 space-y-1">
       <div className="flex items-center gap-2 text-[10px] text-[var(--theme-muted)]">
         <span className={cn('inline-block h-1.5 w-1.5 rounded-full', HEARTBEAT_DOT[freshness])} title={`Heartbeat: ${freshness}`} />
-        <span>PID {card.workerPid ?? '—'}</span>
-        {card.age?.startedAgeSeconds ? <span>• {formatDuration(card.age.startedAgeSeconds)} elapsed</span> : null}
+        {card.age?.startedAgeSeconds ? <span className="font-medium">Running {formatDuration(card.age.startedAgeSeconds)}</span> : null}
+        {card.workerPid ? <span>• PID {card.workerPid}</span> : null}
       </div>
       <TimeBudgetBar card={card} />
       {card.latestSummary ? <p className="mt-1 line-clamp-2 text-[10px] italic text-[var(--theme-muted-2)]">{card.latestSummary}</p> : null}
@@ -351,7 +361,7 @@ function DoneCardMeta({ card }: { card: SwarmKanbanCard }) {
     <div className="mt-2 space-y-1">
       <div className="flex items-center gap-2">
         <span className={cn('inline-block rounded-full border px-1.5 py-0.5 text-[9px] font-semibold', badge.cls)}>{badge.label}</span>
-        {duration ? <span className="text-[9px] text-[var(--theme-muted)]">in {formatDuration(duration)}</span> : null}
+        {duration ? <span className="text-[9px] text-[var(--theme-muted)]">Completed in {formatDuration(duration)}</span> : null}
       </div>
       {card.latestSummary ? <p className="mt-1 line-clamp-2 text-[10px] text-[var(--theme-muted-2)]">{card.latestSummary}</p> : null}
     </div>

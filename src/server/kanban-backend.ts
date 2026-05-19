@@ -124,7 +124,7 @@ function dashboardTaskToCard(task: DashboardKanbanTask): SwarmKanbanCard {
     maxRuntimeSeconds: task.max_runtime_seconds ?? null,
     consecutiveFailures: task.consecutive_failures ?? null,
     lastFailureError: task.last_failure_error ?? null,
-    latestSummary: task.latest_summary ?? null,
+    latestSummary: task.latest_summary ?? task.result ?? null,
     commentCount: task.comment_count ?? null,
     linkCounts: task.link_counts
       ? { parents: task.link_counts.parents ?? 0, children: task.link_counts.children ?? 0 }
